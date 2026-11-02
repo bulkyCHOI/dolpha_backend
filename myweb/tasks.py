@@ -208,6 +208,54 @@ def cleanup_theme_surge_candidates():
         traceback.print_exc()
 
 
+def send_morning_health_check():
+    """매일 아침 06시 서버 정상 작동 상태 보고 텔레그램 알림."""
+    try:
+        from dolpha.telegram_notifier import send_message_async
+        from django.db import connection
+        from django.utils import timezone
+        import socket
+        import platform
+
+        # 1. DB 헬스체크
+        connection.ensure_connection()
+        db_status = "정상"
+
+        # 2. 스케줄러 상태
+        scheduler_status = "동작 중" if (_current_scheduler and _current_scheduler.running) else "확인 필요"
+
+        # 3. 외부 API 상태 (토스·KIS·DART·FDR)
+        from myweb.external_health import format_results, run_external_checks
+
+        external_results = run_external_checks()
+        has_external_failure = any(not r.is_ok for r in external_results)
+
+        now_str = timezone.localtime(timezone.now()).strftime("%Y-%m-%d %H:%M:%S")
+        host_name = socket.gethostname()
+
+        headline = "🟠 [Dolpha 서버 상태 보고 — 외부 API 이상]" if has_external_failure else "🟢 [Dolpha 서버 상태 보고]"
+        summary = (
+            "외부 API 이상이 있습니다. 장 시작 전 확인이 필요합니다."
+            if has_external_failure
+            else "오늘 자동매매 및 급등테마 스케줄러가 정상 가동 준비 상태입니다."
+        )
+        message = (
+            f"{headline}\n\n"
+            f"📅 일시: {now_str}\n"
+            f"🖥️ 호스트: {host_name} ({platform.system()})\n"
+            f"⏱️ 스케줄러: {scheduler_status}\n"
+            f"🗄️ 데이터베이스: {db_status}\n\n"
+            f"🌐 외부 API\n{format_results(external_results)}\n\n"
+            f"{summary}"
+        )
+
+        send_message_async(message)
+        _slog("[모닝리포트] 06:00 서버 상태 텔레그램 전송 완료")
+    except Exception as e:
+        _slog(f"[모닝리포트] 서버 상태 보고 전송 실패: {e}")
+        traceback.print_exc()
+
+
 def my_cron_task_getAndSave_index_data():
     execute_api_task(
         getAndSave_index_data, "getAndSave_index_data", "/getAndSave_index_data"
@@ -506,6 +554,14 @@ def start():
         replace_existing=True,
     )
     print("Scheduled job 'shares_outstanding_weekly' at Monday 08:00 - 상장주식수 갱신 (약 8분)")
+
+    # ── 매일 아침 06:00 서버 상태 헬스체크 보고 ────────────────────
+    add_cron_job(
+        send_morning_health_check,
+        6, 0,
+        "morning_health_check",
+        "매일 아침 06:00 서버 정상 동작 보고 텔레그램 알림",
+    )
 
     # ── 자동매매 사이클 ────────────────────────────────────────────
     # KIS 계좌는 이제 사용자별 DB(KisAccount)에서 관리되므로 서버 재시작 없이

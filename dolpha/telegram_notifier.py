@@ -177,6 +177,11 @@ def _send_message(message: str) -> None:
     thread.start()
 
 
+def send_message_async(message: str) -> None:
+    """일반 텍스트 메시지 전송 (비동기)."""
+    _send_message(message)
+
+
 def _send_with_builder(build_fn) -> None:
     """메시지 빌더를 받아 백그라운드 스레드에서 실행 후 전송."""
     if not _NOTIFIER_ENABLED:

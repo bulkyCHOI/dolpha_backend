@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import time as time_module
+import uuid
 from dataclasses import dataclass
 
 import requests
@@ -46,6 +47,10 @@ _HEADERS = {
         "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
     ),
     "referer": "https://www.tossinvest.com/",
+    "origin": "https://www.tossinvest.com",
+    # 2026-10-30부터 deviceId 쿠키가 없으면 HTTP 400(invalid-request)을 반환한다.
+    # 웹 클라이언트처럼 "WTS-<UUID>" 형식을 프로세스당 하나 생성해 보낸다.
+    "cookie": f"deviceId=WTS-{str(uuid.uuid4()).upper()}",
 }
 
 
