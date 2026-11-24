@@ -2096,6 +2096,37 @@ class TradingEngine:
     # 매도 주문 실행
     # ──────────────────────────────────────────────
 
+    def _get_stop_loss_order_type(self, config: TradingConfig) -> str:
+        """손절 주문 방식을 반환합니다 ('market' 또는 'ioc', 기본 'market')."""
+        import os
+
+        val = (
+            getattr(config, "stop_loss_order_type", None)
+            or getattr(getattr(self, "defaults", None), "stop_loss_order_type", None)
+            or os.environ.get("STOP_LOSS_ORDER_TYPE", "market")
+        )
+        return val.lower() if isinstance(val, str) and val.lower() in ("market", "ioc") else "market"
+
+    def _log_stop_loss_gap(
+        self, config: TradingConfig, avg_price: float | None, current_price: float, reason: str
+    ) -> None:
+        """1분 사이클 사이 갭 하락으로 손절가를 이탈한 경우 갭 폭을 기록합니다."""
+        if not current_price or current_price <= 0:
+            return
+        stop_line = None
+        if getattr(config, "theme_pullback_low", None):
+            stop_line = float(config.theme_pullback_low)
+        elif avg_price and config.stop_loss and config.trading_mode == "manual":
+            stop_line = avg_price * (1.0 - float(config.stop_loss) / 100.0)
+        if stop_line and stop_line > 0 and current_price < stop_line:
+            gap_pct = (stop_line - current_price) / stop_line * 100.0
+            if gap_pct >= 0.3:
+                order_log(
+                    f"[갭손절] {config.stock_name}({config.stock_code}) "
+                    f"손절가={stop_line:,.0f}원 → 현재가={current_price:,.0f}원 "
+                    f"(갭 -{gap_pct:.2f}%, 사유: {reason})"
+                )
+
     def execute_sell_order(
         self,
         config: TradingConfig,
@@ -2165,8 +2196,17 @@ class TradingEngine:
                 profit_loss  = sell_amount - cost
                 profit_loss_pct = profit_loss / cost * 100.0 if cost > 0 else 0.0
 
-            # KIS 시장가 매도 주문
-            result = KIS.MakeSellMarketOrder(stock_code, holding_qty, self._credential_for(config))
+            # 손절 주문 방식 선택 (기본: market, 옵션: ioc)
+            sell_order_type = "market"
+            if entry_type == "STOP_LOSS":
+                sell_order_type = self._get_stop_loss_order_type(config)
+                self._log_stop_loss_gap(config, avg_price, current_price, reason)
+
+            # KIS 매도 주문 (손절 IOC 옵션 또는 기본 시장가)
+            if sell_order_type == "ioc":
+                result = KIS.MakeSellIOCOrder(stock_code, holding_qty, 0, self._credential_for(config))
+            else:
+                result = KIS.MakeSellMarketOrder(stock_code, holding_qty, self._credential_for(config))
             if result is None:
                 err_msg = _pop_order_error("sell")
                 self.last_sell_error = err_msg or "증권사 매도 주문 접수 실패"
