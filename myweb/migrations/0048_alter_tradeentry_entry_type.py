@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('myweb', '0046_theme_surge_risk_gates'),
+        ('myweb', '0047_trading_safety_killswitch'),
     ]
 
     operations = [

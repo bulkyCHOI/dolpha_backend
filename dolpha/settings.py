@@ -274,3 +274,4 @@ KIS_APP_KEY    = KIS_REAL_APP_KEY or os.environ.get('KIS_APP_KEY', '')
 # ─────────────────────────────────────────────────────────────
 TRADING_KILL_SWITCH = os.environ.get('TRADING_KILL_SWITCH', 'false').lower() in ('1', 'true', 'yes')
 ALLOW_REAL_ORDERS = os.environ.get('ALLOW_REAL_ORDERS', 'false').lower() in ('1', 'true', 'yes')
+THEME_SURGE_MARKET_REGIME_FILTER = os.environ.get('THEME_SURGE_MARKET_REGIME_FILTER', 'true').lower() in ('1', 'true', 'yes')

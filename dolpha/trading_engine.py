@@ -665,6 +665,24 @@ class TradingEngine:
                     reason=block_reason(context["block_reason"], decision.reason),
                 )
 
+            from django.conf import settings as django_settings
+            if decision.passed and getattr(django_settings, "THEME_SURGE_MARKET_REGIME_FILTER", True):
+                from dolpha.theme_surge.market_regime import is_market_bearish
+
+                bearish, regime_detail = is_market_bearish()
+                if bearish:
+                    msg = (
+                        f"시장국면 필터 차단(약세장): "
+                        f"KOSPI {regime_detail['kospi_close']:.2f}<MA20({regime_detail['kospi_ma']:.2f}), "
+                        f"KOSDAQ {regime_detail['kosdaq_close']:.2f}<MA20({regime_detail['kosdaq_ma']:.2f})"
+                    )
+                    print(f"[{config.stock_name}] {msg}")
+                    decision = replace(
+                        decision,
+                        passed=False,
+                        reason=f"{msg} | 신호: {decision.reason}",
+                    )
+
             print(
                 f"[{config.stock_name}] 급등테마주 진입 판정:"
                 f" {'충족' if decision.passed else '미충족'} — {decision.reason}"
@@ -686,7 +704,8 @@ class TradingEngine:
 
         account_mode = None
         try:
-            account_mode = resolve_account(self.user, "theme_surge").account_mode
+            acct = resolve_account(self.user, "theme_surge")
+            account_mode = getattr(acct, "account_mode", None) or getattr(acct, "mode", None)
         except KisCredentialError:
             pass
         return load_exit_settings(
