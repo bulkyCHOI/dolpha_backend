@@ -250,3 +250,8 @@ def notify_failure_async(order_type, stock_name, stock_code, error_msg, user, co
     """주문 실패 알림 전송."""
     _send_with_builder(lambda: format_failure(order_type, stock_name, stock_code, error_msg,
         _get_is_virtual(user, config.strategy_type), timestamp))
+
+
+def notify_alert_async(title: str, detail: str):
+    """시스템/잔고조회/대사 경보 알림 전송."""
+    _send_with_builder(lambda: f"⚠️ [{title}]\n{detail}")

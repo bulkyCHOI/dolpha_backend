@@ -239,10 +239,13 @@ def GetMyStockList(account=None) -> list:
         else:
             fail_count += 1
             try:
-                err_code = res.json().get("msg_cd", "")
+                err_json = res.json()
+                err_code = err_json.get("msg_cd", "")
+                err_msg = err_json.get("msg1", "")
             except ValueError:  # 에러 응답이 JSON 이 아닌 경우(502/504 HTML 등)
                 err_code = f"HTTP {res.status_code}"
-            print(f"[KIS] GetMyStockList 오류: {err_code}")
+                err_msg = ""
+            print(f"[KIS] GetMyStockList 오류: {err_code} {err_msg}".strip())
             # 연속조회 도중 실패했는데 여기까지 모은 목록을 그대로 돌려주면,
             # 호출부는 그것을 '완전한 계좌 스냅샷'으로 믿는다. 그 결과 아직
             # 보유 중인 종목이 '계좌에 없음'으로 오판되어 포지션이 청산된 것처럼

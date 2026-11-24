@@ -701,6 +701,7 @@ class TradeEntry(models.Model):
         ("EXIT_FULL", "전량청산"),
         ("STOP_LOSS", "손절"),
         ("TRAILING_STOP", "트레일링스탑"),
+        ("LEDGER_ADJUSTMENT", "장부정리"),
     ]
 
     user = models.ForeignKey(
