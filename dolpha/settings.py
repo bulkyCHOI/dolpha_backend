@@ -268,3 +268,9 @@ KIS_ACCOUNT_CD = os.environ.get('KIS_ACCOUNT_CD', '01')
 KIS_MODE       = os.environ.get('KIS_MODE', 'REAL')   # REAL | VIRTUAL (자동매매 모드)
 # KIS_APP_KEY가 설정된 경우 실계좌로 간주 (하위 호환)
 KIS_APP_KEY    = KIS_REAL_APP_KEY or os.environ.get('KIS_APP_KEY', '')
+
+# ─────────────────────────────────────────────────────────────
+# 매매 안전장치 설정
+# ─────────────────────────────────────────────────────────────
+TRADING_KILL_SWITCH = os.environ.get('TRADING_KILL_SWITCH', 'false').lower() in ('1', 'true', 'yes')
+ALLOW_REAL_ORDERS = os.environ.get('ALLOW_REAL_ORDERS', 'false').lower() in ('1', 'true', 'yes')

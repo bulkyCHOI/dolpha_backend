@@ -554,6 +554,13 @@ class TradingDefaults(models.Model):
         default=default_theme_surge_entry_cutoff
     )  # 이 시각 이후 신규 진입 금지
 
+    # ── 매매 안전장치 (킬스위치 · 손실한도 전체중지 · 1회 주문금액 상한) ──
+    global_kill_switch = models.BooleanField(default=False)              # 전역 킬스위치 (모든 신규 주문 차단)
+    halt_all_trading_on_daily_loss = models.BooleanField(default=False)  # 일일 손실한도 도달 시 전체 매매 중지
+    max_order_amount_pct = models.FloatField(
+        null=True, blank=True, default=None
+    )  # 1회 주문금액 상한(%, None이면 모의계좌 미적용 / 실계좌 기본 5.0%)
+
     # ── 종목 화면 재무 필터 기본값 ───────────────────────────
     # MTT · 52주 신고가 등 종목 목록 화면의 재무 필터 초기값.
     # null 이면 해당 조건을 걸지 않는다(= 전체 표시).
@@ -1029,6 +1036,7 @@ class KisAccount(models.Model):
     encrypted_app_secret = models.TextField()             # 암호화된 앱시크릿
     is_default = models.BooleanField(default=False)       # 전략 미지정 시 사용할 계좌
     is_active = models.BooleanField(default=True)
+    real_order_confirmed = models.BooleanField(default=False)  # 실계좌(REAL) 주문 확인 플래그
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

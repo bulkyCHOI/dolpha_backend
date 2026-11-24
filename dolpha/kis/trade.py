@@ -335,6 +335,20 @@ def format_user_friendly_order_error(raw_error: str) -> str:
     return f"증권사 주문 실패: {raw}"
 
 
+def _check_order_safety(cred, side: str) -> str | None:
+    """주문 직전 전역 킬스위치 및 실계좌 확인 플래그를 검증한다."""
+    from django.conf import settings
+
+    if side == "buy" and getattr(settings, "TRADING_KILL_SWITCH", False):
+        return "전역 킬스위치(TRADING_KILL_SWITCH) 활성화로 신규 매수 주문이 차단되었습니다."
+    if not cred.is_virtual and not (
+        getattr(cred, "real_order_confirmed", False)
+        or getattr(settings, "ALLOW_REAL_ORDERS", False)
+    ):
+        return "실계좌 주문 확인 플래그가 비활성화되어 주문이 거부되었습니다."
+    return None
+
+
 def MakeBuyMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
     """
     시장가 매수 주문을 접수합니다.
@@ -347,6 +361,11 @@ def MakeBuyMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
         실패: None
     """
     cred = resolve_credential(account)
+    safety_err = _check_order_safety(cred, "buy")
+    if safety_err:
+        print(f"[KIS] MakeBuyMarketOrder({stock_code}, {qty}) 차단: {safety_err}")
+        LAST_ORDER_ERROR["buy"] = safety_err
+        return None
     _sleep(cred)
 
     tr_id = "VTTC0012U" if cred.is_virtual else "TTTC0012U"
@@ -396,6 +415,11 @@ def MakeSellMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
         실패: None
     """
     cred = resolve_credential(account)
+    safety_err = _check_order_safety(cred, "sell")
+    if safety_err:
+        print(f"[KIS] MakeSellMarketOrder({stock_code}, {qty}) 차단: {safety_err}")
+        LAST_ORDER_ERROR["sell"] = safety_err
+        return None
     _sleep(cred)
 
     tr_id = "VTTC0011U" if cred.is_virtual else "TTTC0011U"
@@ -446,6 +470,11 @@ def MakeBuyMarketOrderUS(stock_code: str, qty: int, exchange: str = "NASD", acco
         실패: None
     """
     cred = resolve_credential(account)
+    safety_err = _check_order_safety(cred, "buy")
+    if safety_err:
+        print(f"[KIS] MakeBuyMarketOrderUS({stock_code}, {qty}) 차단: {safety_err}")
+        LAST_ORDER_ERROR["buy"] = safety_err
+        return None
     _sleep(cred)
 
     tr_id = "VTTT1002U" if cred.is_virtual else "TTTT1002U"

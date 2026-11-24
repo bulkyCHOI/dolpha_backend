@@ -48,6 +48,7 @@ class KisCredential:
     account_cd: str
     is_virtual: bool
     label: str = ""          # 로그 표기용 (계좌 별칭 또는 "REAL"/"VIRTUAL")
+    real_order_confirmed: bool = False  # 실계좌 주문 확인 플래그
 
     @property
     def url_base(self) -> str:

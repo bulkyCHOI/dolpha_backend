@@ -42,4 +42,5 @@ def credential_for_account(account) -> KisCredential:
         account_cd=account.account_cd or "01",
         is_virtual=account.is_virtual,
         label=account.name,
+        real_order_confirmed=bool(getattr(account, "real_order_confirmed", False)),
     )

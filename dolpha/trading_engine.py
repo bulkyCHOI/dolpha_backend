@@ -213,6 +213,19 @@ class TradingEngine:
         stock_code = config.stock_code
         stock_name = config.stock_name
 
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 매도 주문 차단")
+            self.last_sell_error = "일일 손실한도 도달로 전체 매매가 중지되었습니다."
+            return False
+
+        if self._is_kill_switch_active():
+            print(f"[{stock_name}] 전역 킬스위치 활성화 — 신규 매수 주문 차단")
+            return False
+
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 신규 매수 주문 차단")
+            return False
+
         # 계좌 실제 보유 수량 확인 — 다른 전략 몫과 구분해서 확인해야 함
         try:
             my_stocks = KIS.GetMyStockList(self._credential_for(config))
@@ -364,6 +377,69 @@ class TradingEngine:
 
         return DEFAULT_MAX_POSITION_PCT
 
+    def _order_amount_cap_pct(self, config: TradingConfig) -> float | None:
+        """1회 주문금액 상한(%).
+
+        TradingDefaults.max_order_amount_pct가 설정되어 있으면 그 값을 사용하고,
+        미설정 시 실계좌(REAL)는 기본 5.0%, 모의계좌(VIRTUAL)는 None(미적용)을 반환한다.
+        """
+        try:
+            defaults = getattr(self.user, "trading_defaults", None)
+            configured = getattr(defaults, "max_order_amount_pct", None)
+            if configured is not None and float(configured) > 0:
+                return float(configured)
+        except Exception:
+            pass
+
+        try:
+            cred = self._credential_for(config)
+            if not cred.is_virtual:
+                return 5.0
+        except Exception:
+            pass
+        return None
+
+    def _is_kill_switch_active(self) -> bool:
+        """전역 킬스위치(settings.TRADING_KILL_SWITCH 또는 TradingDefaults.global_kill_switch) 확인."""
+        from django.conf import settings
+
+        if getattr(settings, "TRADING_KILL_SWITCH", False):
+            return True
+        try:
+            defaults = getattr(self.user, "trading_defaults", None)
+            return bool(getattr(defaults, "global_kill_switch", False))
+        except Exception:
+            return False
+
+    def _is_daily_loss_halt_active(self) -> bool:
+        """일일 손실한도 도달 시 전체 매매 중지 옵션이 켜져 있고 한도에 도달했는지 확인."""
+        try:
+            from myweb.models import TradingDefaults
+            defaults = TradingDefaults.objects.filter(user=self.user).first()
+            if not getattr(defaults, "halt_all_trading_on_daily_loss", False):
+                return False
+            from dolpha.theme_surge.entry_gates import load_entry_gate_settings
+            gate_settings = load_entry_gate_settings(defaults)
+            from django.utils import timezone
+            from dolpha.theme_surge.entry_context import load_daily_stats
+            stats = load_daily_stats(self.user, timezone.now())
+            if gate_settings.daily_max_losses and stats.realized_losses >= gate_settings.daily_max_losses:
+                return True
+            if gate_settings.daily_max_loss_pct:
+                balances = getattr(self, "_cycle_balances", None) or {}
+                total_cap = sum(
+                    float(b.get("ConfirmedCapital") or 0)
+                    for b in balances.values()
+                    if isinstance(b, dict)
+                )
+                if total_cap > 0:
+                    loss_pct = -stats.realized_pnl / total_cap * 100.0
+                    if loss_pct >= gate_settings.daily_max_loss_pct:
+                        return True
+        except Exception:
+            pass
+        return False
+
     def _cap_position_amount(
         self, config: TradingConfig, pos_amount: float, confirmed_capital: float
     ) -> float:
@@ -379,6 +455,9 @@ class TradingEngine:
             return pos_amount
 
         cap_pct = self._position_cap_pct(config)
+        order_cap_pct = self._order_amount_cap_pct(config)
+        if order_cap_pct is not None:
+            cap_pct = min(cap_pct, order_cap_pct) if cap_pct is not None else order_cap_pct
         if cap_pct is None:
             return pos_amount
 
@@ -1821,6 +1900,19 @@ class TradingEngine:
         stock_code = config.stock_code
         stock_name = config.stock_name
 
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 매도 주문 차단")
+            self.last_sell_error = "일일 손실한도 도달로 전체 매매가 중지되었습니다."
+            return False
+
+        if self._is_kill_switch_active():
+            print(f"[{stock_name}] 전역 킬스위치 활성화 — 신규 매수 주문 차단")
+            return False
+
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 신규 매수 주문 차단")
+            return False
+
         try:
             buy_qty = int(amount / current_price)
 
@@ -2025,6 +2117,19 @@ class TradingEngine:
         """
         stock_code = config.stock_code
         stock_name = config.stock_name
+
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 매도 주문 차단")
+            self.last_sell_error = "일일 손실한도 도달로 전체 매매가 중지되었습니다."
+            return False
+
+        if self._is_kill_switch_active():
+            print(f"[{stock_name}] 전역 킬스위치 활성화 — 신규 매수 주문 차단")
+            return False
+
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 신규 매수 주문 차단")
+            return False
 
         try:
             holding_qty = holding_info["qty"] if holding_info else 0
@@ -2233,6 +2338,19 @@ class TradingEngine:
         """
         stock_code = config.stock_code
         stock_name = config.stock_name
+
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 매도 주문 차단")
+            self.last_sell_error = "일일 손실한도 도달로 전체 매매가 중지되었습니다."
+            return False
+
+        if self._is_kill_switch_active():
+            print(f"[{stock_name}] 전역 킬스위치 활성화 — 신규 매수 주문 차단")
+            return False
+
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 신규 매수 주문 차단")
+            return False
 
         try:
             holding_qty = holding_info["qty"] if holding_info else 0
@@ -2998,6 +3116,19 @@ class TradingEngine:
 
         stock_code = config.stock_code
         stock_name = config.stock_name
+
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 매도 주문 차단")
+            self.last_sell_error = "일일 손실한도 도달로 전체 매매가 중지되었습니다."
+            return False
+
+        if self._is_kill_switch_active():
+            print(f"[{stock_name}] 전역 킬스위치 활성화 — 신규 매수 주문 차단")
+            return False
+
+        if self._is_daily_loss_halt_active():
+            print(f"[{stock_name}] 일일 손실한도 도달(전체 매매 중지 옵션) — 신규 매수 주문 차단")
+            return False
         current_remaining = remaining_qty
         deadline = time.monotonic() + SELL_RETRY_BUDGET_SEC
 
@@ -3334,6 +3465,10 @@ class TradingEngine:
         self._cycle_balances = balances
         if not balances:
             print("[TradingEngine] 사용 가능한 계좌 잔고 없음 — 종료")
+            return
+
+        if self._is_daily_loss_halt_active():
+            print("[TradingEngine] 일일 손실한도 도달(전체 매매 중지 옵션) — 사이클 전체 중지")
             return
 
         # 실시간 가용 현금 추적용 — calculate_position_size는 ConfirmedCapital
