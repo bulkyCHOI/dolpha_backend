@@ -39,6 +39,8 @@ class StopLossSlippageTests(TestCase):
         )
         self.engine = TradingEngine(self.user)
         self.engine._credential_for = lambda cfg: MagicMock(token_cache_key="test")
+        self.engine._reconcile_partial_fills = lambda cfg: None
+        self.engine._deactivate_config = lambda cfg: True
 
     @patch("dolpha.trading_engine.telegram_notifier")
     @patch("dolpha.trading_engine.KIS")
