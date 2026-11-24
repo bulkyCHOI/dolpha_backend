@@ -484,3 +484,55 @@ class ExitFinalizerTests(TestCase):
         with patch("dolpha.kis.holiday.is_trading_day", return_value=True):
             self.assertEqual(count_trading_days(date(2026, 9, 8), date(2026, 9, 8)), 1)
             self.assertEqual(count_trading_days(date(2026, 9, 7), date(2026, 9, 9)), 3)
+
+
+class RealAccountOvernightOffTests(TestCase):
+    """실계좌일 때 기본 당일청산(오버나이트 OFF), 모의계좌는 기존 동작 유지."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from myweb.models import TradingDefaults
+
+        User = get_user_model()
+        self.user = User.objects.create(username="real_ov_tester")
+        self.defaults = TradingDefaults.objects.create(
+            user=self.user,
+            theme_surge_overnight_enabled=True,
+            theme_surge_overnight_conditions=["foreign", "program"],
+            theme_surge_overnight_min_count=2,
+        )
+
+    def test_load_exit_settings_forces_overnight_off_for_real(self):
+        from dolpha.theme_surge.exit_rules import load_exit_settings
+
+        real_settings = load_exit_settings(self.defaults, account_mode="REAL")
+        self.assertFalse(real_settings.overnight_enabled)
+
+        real_default_settings = load_exit_settings(None, account_mode="REAL")
+        self.assertFalse(real_default_settings.overnight_enabled)
+
+    def test_load_exit_settings_preserves_overnight_for_virtual(self):
+        from dolpha.theme_surge.exit_rules import load_exit_settings
+
+        virtual_settings = load_exit_settings(self.defaults, account_mode="VIRTUAL")
+        self.assertTrue(virtual_settings.overnight_enabled)
+
+        unspecified_settings = load_exit_settings(self.defaults)
+        self.assertTrue(unspecified_settings.overnight_enabled)
+
+    def test_trading_engine_uses_account_mode_for_overnight(self):
+        from types import SimpleNamespace
+        from dolpha.trading_engine import TradingEngine
+
+        engine = TradingEngine(self.user)
+        with patch(
+            "dolpha.strategy_account.resolve_account",
+            return_value=SimpleNamespace(account_mode="REAL"),
+        ):
+            self.assertFalse(engine._theme_exit_settings().overnight_enabled)
+
+        with patch(
+            "dolpha.strategy_account.resolve_account",
+            return_value=SimpleNamespace(account_mode="VIRTUAL"),
+        ):
+            self.assertTrue(engine._theme_exit_settings().overnight_enabled)

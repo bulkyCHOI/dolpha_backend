@@ -115,11 +115,13 @@ def _float_or(value, fallback: float) -> float:
         return fallback
 
 
-def load_exit_settings(defaults) -> ExitSettings:
+def load_exit_settings(defaults, account_mode: str | None = None) -> ExitSettings:
     """TradingDefaults 에서 급등테마주 청산 설정을 읽는다.
 
     설정 객체가 없거나 필드가 비어 있으면 config.py 기본값으로 대체한다.
+    실계좌(account_mode == "REAL")일 때는 안전을 위해 오버나이트를 비활성화(당일청산)한다.
     """
+    is_real = account_mode == "REAL"
     if defaults is None:
         stages = normalize_stages(DEFAULT_EXIT_STAGES)
         return ExitSettings(
@@ -133,7 +135,7 @@ def load_exit_settings(defaults) -> ExitSettings:
             trailing_bar_count=DEFAULT_TRAILING_BAR_COUNT,
             force_exit_enabled=True,
             force_exit_time=DEFAULT_FORCE_EXIT_TIME,
-            overnight_enabled=DEFAULT_OVERNIGHT_ENABLED,
+            overnight_enabled=False if is_real else DEFAULT_OVERNIGHT_ENABLED,
             overnight_conditions=tuple(normalize_conditions(None)),
             overnight_min_count=DEFAULT_OVERNIGHT_MIN_COUNT,
             overnight_max_days=DEFAULT_OVERNIGHT_MAX_DAYS,
@@ -169,8 +171,12 @@ def load_exit_settings(defaults) -> ExitSettings:
         force_exit_enabled=bool(getattr(defaults, "theme_surge_force_exit_enabled", True)),
         force_exit_time=getattr(defaults, "theme_surge_force_exit_time", None)
         or DEFAULT_FORCE_EXIT_TIME,
-        overnight_enabled=bool(
-            getattr(defaults, "theme_surge_overnight_enabled", DEFAULT_OVERNIGHT_ENABLED)
+        overnight_enabled=(
+            False
+            if is_real
+            else bool(
+                getattr(defaults, "theme_surge_overnight_enabled", DEFAULT_OVERNIGHT_ENABLED)
+            )
         ),
         overnight_conditions=overnight_conditions,
         overnight_min_count=max(

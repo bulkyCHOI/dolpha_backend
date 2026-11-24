@@ -136,7 +136,18 @@ def finalize_theme_exit_signals() -> dict:
             skipped += 1
             continue
 
-        settings = load_exit_settings(getattr(config.user, "trading_defaults", None))
+        from dolpha.kis.auth import KisCredentialError
+        from dolpha.strategy_account import resolve_account
+
+        account_mode = None
+        try:
+            account_mode = resolve_account(config.user, "theme_surge").account_mode
+        except KisCredentialError:
+            pass
+        settings = load_exit_settings(
+            getattr(config.user, "trading_defaults", None),
+            account_mode=account_mode,
+        )
         meta = (
             ThemeEntrySignal.objects
             .filter(user=config.user, stock_code=config.stock_code, date=today)
