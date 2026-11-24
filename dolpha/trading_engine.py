@@ -680,9 +680,19 @@ class TradingEngine:
 
     def _theme_exit_settings(self):
         """유저의 급등테마주 청산 설정을 읽습니다 (없으면 config.py 기본값)."""
+        from dolpha.kis.auth import KisCredentialError
+        from dolpha.strategy_account import resolve_account
         from dolpha.theme_surge.exit_rules import load_exit_settings
 
-        return load_exit_settings(getattr(self.user, "trading_defaults", None))
+        account_mode = None
+        try:
+            account_mode = resolve_account(self.user, "theme_surge").account_mode
+        except KisCredentialError:
+            pass
+        return load_exit_settings(
+            getattr(self.user, "trading_defaults", None),
+            account_mode=account_mode,
+        )
 
     def _uses_theme_exit(self, config: TradingConfig) -> bool:
         """이 설정에 급등테마주 전용 청산 규칙을 적용해야 하는지 판정합니다."""
