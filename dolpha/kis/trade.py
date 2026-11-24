@@ -430,6 +430,50 @@ def MakeSellMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
 
 
 # ─────────────────────────────────────────────────────────────
+# IOC 매도 (즉시체결 후 잔량자동취소)
+# ─────────────────────────────────────────────────────────────
+
+def MakeSellIOCOrder(stock_code: str, qty: int, price: int = 0, account=None) -> dict | None:
+    """
+    IOC(Immediate-Or-Cancel) 매도 주문을 접수합니다.
+    price <= 0 이면 IOC 시장가(ORD_DVSN='13'), price > 0 이면 IOC 지정가(ORD_DVSN='11')를 사용합니다.
+    """
+    cred = resolve_credential(account)
+    _sleep(cred)
+
+    tr_id = "VTTC0011U" if cred.is_virtual else "TTTC0011U"
+    path  = "uapi/domestic-stock/v1/trading/order-cash"
+    url   = f"{cred.url_base}/{path}"
+
+    ord_dvsn = "11" if price > 0 else "13"
+    data = {
+        **_account_params(cred),
+        "PDNO":     stock_code,
+        "ORD_DVSN": ord_dvsn,
+        "ORD_QTY":  str(int(qty)),
+        "ORD_UNPR": str(int(price)) if price > 0 else "0",
+    }
+
+    headers = GetHeaders(tr_id=tr_id, custtype="P", account=cred)
+    headers["hashkey"] = GetHashKey(data, cred)
+
+    res = requests.post(url, headers=headers, data=json.dumps(data), timeout=10, verify=False)
+    if res.status_code == 200 and res.json().get("rt_cd") == "0":
+        order = res.json()["output"]
+        return {
+            "OrderNum":  order["KRX_FWDG_ORD_ORGNO"],
+            "OrderNum2": order["ODNO"],
+            "OrderTime": order["ORD_TMD"],
+        }
+    else:
+        d = res.json()
+        err = f"{d.get('msg_cd', '')} {d.get('msg1', res.text[:200])}".strip()
+        print(f"[KIS] MakeSellIOCOrder({stock_code}, {qty}, {price}) 실패: {err}")
+        LAST_ORDER_ERROR["sell"] = err
+        return None
+
+
+# ─────────────────────────────────────────────────────────────
 # 해외주식 시장가 매수
 # ─────────────────────────────────────────────────────────────
 
