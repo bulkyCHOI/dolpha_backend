@@ -56,7 +56,7 @@ def load_daily_stats(user, now: datetime) -> DailyStats:
         filled_quantity__gt=0,
         filled_at__gte=start,
         filled_at__lt=end,
-    )
+    ).exclude(entry_type="LEDGER_ADJUSTMENT")
 
     rounds_started = base.filter(trade_type="BUY", entry_type="INITIAL").count()
 

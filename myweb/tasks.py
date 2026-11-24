@@ -262,6 +262,58 @@ def my_cron_task_getAndSave_index_data():
     )
 
 
+def build_snapshot_ledger_diff_report(user, snapshot_date, account) -> dict:
+    """15:40 스냅샷 시점 계좌 실보유와 DB 장부 순보유의 diff 리포트를 생성합니다."""
+    from collections import defaultdict
+    from dolpha.kis.credentials import credential_for_account
+    from dolpha.kis.trade import GetMyStockList
+    from myweb.models import TradeEntry
+
+    stocks = GetMyStockList(credential_for_account(account))
+    account_qty_by_code = {
+        s["StockCode"]: int(s.get("StockAmt", 0))
+        for s in stocks
+        if int(s.get("StockAmt", 0)) > 0
+    }
+    stock_names = {s["StockCode"]: s.get("StockName", "") for s in stocks}
+
+    ledger_qty_by_code: dict[str, int] = defaultdict(int)
+    entries = (
+        TradeEntry.objects.filter(user=user, filled_quantity__gt=0)
+        .exclude(entry_type="LEDGER_ADJUSTMENT")
+        .values("stock_code", "stock_name", "trade_type", "filled_quantity")
+    )
+    for row in entries:
+        code = row["stock_code"]
+        stock_names.setdefault(code, row["stock_name"])
+        qty = int(row["filled_quantity"] or 0)
+        if row["trade_type"] == "BUY":
+            ledger_qty_by_code[code] += qty
+        elif row["trade_type"] == "SELL":
+            ledger_qty_by_code[code] -= qty
+
+    all_codes = sorted(set(account_qty_by_code) | set(ledger_qty_by_code))
+    diffs = []
+    for code in all_codes:
+        acc_qty = account_qty_by_code.get(code, 0)
+        led_qty = ledger_qty_by_code.get(code, 0)
+        if acc_qty != led_qty:
+            diffs.append({
+                "stock_code": code,
+                "stock_name": stock_names.get(code, ""),
+                "account_qty": acc_qty,
+                "ledger_qty": led_qty,
+                "diff": acc_qty - led_qty,
+            })
+
+    return {
+        "date": str(snapshot_date),
+        "user_id": user.id,
+        "account_name": account.name,
+        "diffs": diffs,
+    }
+
+
 def save_daily_account_snapshots():
     """활성 TradingConfig가 있는 모든 유저의 기본 계좌 잔고 스냅샷을 저장합니다 (장 마감 후 호출)."""
     try:
@@ -302,6 +354,14 @@ def save_daily_account_snapshots():
                     },
                 )
                 _slog(f"[계좌스냅샷] 유저 {user.email} {today} 저장 완료")
+                try:
+                    diff_report = build_snapshot_ledger_diff_report(user, today, account)
+                    if diff_report["diffs"]:
+                        _slog(f"[계좌스냅샷-장부Diff] {user.email} 차이 {len(diff_report['diffs'])}건: {diff_report['diffs']}")
+                    else:
+                        _slog(f"[계좌스냅샷-장부Diff] {user.email} 일치")
+                except Exception as diff_err:
+                    _slog(f"[계좌스냅샷-장부Diff] {user.email} 리포트 생성 실패: {diff_err}")
             except KisCredentialError as e:
                 _slog(f"[계좌스냅샷] 유저 {user_id} 계좌 오류: {e}")
             except Exception as e:

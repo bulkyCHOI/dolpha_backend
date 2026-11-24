@@ -2925,9 +2925,9 @@ class TradingEngine:
             )
         return {"qty": min(db_qty, account_qty), "avg_price": db_avg or account_info["avg_price"]}
 
-    def _reconcile_positions(self, holdings_by_account: dict[str, list[dict]]) -> None:
+    def _reconcile_positions(self, holdings_by_account: dict[str, list[dict]]) -> list[dict]:
         """
-        실제 계좌 보유 종목과 DB 포지션을 대조하여 불일치 설정을 비활성화합니다.
+        실제 계좌 보유 종목과 DB 포지션을 대조하여 불일치 설정을 비활성화하고 차이 리포트를 반환합니다.
 
         엔진 밖에서 매도가 이루어진 경우(수동 매도, 장애 후 복구 등)
         DB의 is_active 가 True 로 남아 있어도 이 메서드가 정리합니다.
@@ -2948,6 +2948,7 @@ class TradingEngine:
             key: {s["StockCode"] for s in stocks}
             for key, stocks in holdings_by_account.items()
         }
+        diffs: list[dict] = []
 
         for config in list(TradingConfig.objects.filter(user=self.user, is_active=True)):
             if not self._buy_entries(config).exists():
@@ -2965,14 +2966,35 @@ class TradingEngine:
                 continue
 
             if config.stock_code not in held_codes:
+                ledger_qty = self._db_net_holding(config)["qty"]
                 print(
                     f"[{config.stock_name}] 계좌에 없는 포지션 감지"
-                    f" — DB 정리 후 비활성화"
+                    f" — DB 정리 후 비활성화 (장부={ledger_qty}주, 계좌=0주)"
                 )
                 self._reconcile_partial_fills(config)
                 self._deactivate_config(config)
+                diffs.append({
+                    "config_id": config.id,
+                    "stock_code": config.stock_code,
+                    "stock_name": config.stock_name,
+                    "strategy_type": config.strategy_type,
+                    "ledger_qty": ledger_qty,
+                    "account_qty": 0,
+                    "action": "deactivated",
+                })
+
+        if diffs:
+            lines = [
+                f"- {d['stock_name']}({d['stock_code']}) [{d['strategy_type']}]: "
+                f"장부 {d['ledger_qty']}주 vs 계좌 0주 -> 비활성화"
+                for d in diffs
+            ]
+            report_text = "\n".join(lines)
+            print(f"[ReconcileReport] 불일치 {len(diffs)}건 발견:\n{report_text}")
+            telegram_notifier.notify_alert_async("장부-계좌 불일치 감지", report_text)
 
         self._warn_orphan_positions(held_codes_by_account)
+        return diffs
 
     def _retry_sell_order(
         self,
@@ -3304,16 +3326,17 @@ class TradingEngine:
                     f" 현금={balance['RemainMoney']:,.0f}원"
                 )
             except Exception as e:
-                print(f"[TradingEngine] 계좌 '{account.name}' 잔고 조회 실패: {e}")
+                msg = f"계좌 '{account.name}' 잔고 조회 실패: {e}"
+                print(f"[TradingEngine] {msg}")
+                telegram_notifier.notify_alert_async("잔고조회 실패", msg)
                 continue
 
             try:
                 holdings[key] = KIS.GetMyStockList(credential)
             except Exception as e:
-                print(
-                    f"[TradingEngine] 계좌 '{account.name}' 보유 종목 조회 실패: {e}"
-                    " — 포지션 재조정 건너뜀"
-                )
+                msg = f"계좌 '{account.name}' 보유 종목 조회 실패: {e}"
+                print(f"[TradingEngine] {msg} — 포지션 재조정 건너뜀")
+                telegram_notifier.notify_alert_async("보유종목 조회 실패", msg)
 
         return balances, holdings
 

@@ -171,7 +171,7 @@ class Command(BaseCommand):
         qs = TradeEntry.objects.filter(
             trading_config__strategy_type=STRATEGY_TYPE,
             trade_type__in=("BUY", "SELL"), filled_quantity__gt=0, created_at__gte=since,
-        ).select_related("user")
+        ).exclude(entry_type="LEDGER_ADJUSTMENT").select_related("user")
         signals = ThemeEntrySignal.objects.filter(checked_at__gte=since)
         if options["user"]:
             try:
