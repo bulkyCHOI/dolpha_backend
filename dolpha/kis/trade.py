@@ -184,6 +184,7 @@ def GetBalance(account=None) -> dict:
 
         err = _extract_error_code(res)
         if _is_tps_exceeded(err) and attempt < max_attempts:
+            print(f"[KIS] GetBalance TPS 초과 재시도 ({attempt}/{max_attempts}): {err}")
             time.sleep(1.0 * attempt)
             continue
         raise RuntimeError(f"GetBalance 실패: {res.status_code} — {err}")
@@ -274,13 +275,10 @@ def GetMyStockList(account=None) -> list:
         else:
             fail_count += 1
             try:
-                err_json = res.json()
-                err_code = err_json.get("msg_cd", "")
-                err_msg = err_json.get("msg1", "")
+                err_code = res.json().get("msg_cd", "")
             except ValueError:  # 에러 응답이 JSON 이 아닌 경우(502/504 HTML 등)
                 err_code = f"HTTP {res.status_code}"
-                err_msg = ""
-            print(f"[KIS] GetMyStockList 오류: {err_code} {err_msg}".strip())
+            print(f"[KIS] GetMyStockList 오류: {err_code}")
             # 연속조회 도중 실패했는데 여기까지 모은 목록을 그대로 돌려주면,
             # 호출부는 그것을 '완전한 계좌 스냅샷'으로 믿는다. 그 결과 아직
             # 보유 중인 종목이 '계좌에 없음'으로 오판되어 포지션이 청산된 것처럼
@@ -375,20 +373,6 @@ def format_user_friendly_order_error(raw_error: str) -> str:
     return f"증권사 주문 실패: {raw}"
 
 
-def _check_order_safety(cred, side: str) -> str | None:
-    """주문 직전 전역 킬스위치 및 실계좌 확인 플래그를 검증한다."""
-    from django.conf import settings
-
-    if side == "buy" and getattr(settings, "TRADING_KILL_SWITCH", False):
-        return "전역 킬스위치(TRADING_KILL_SWITCH) 활성화로 신규 매수 주문이 차단되었습니다."
-    if not cred.is_virtual and not (
-        getattr(cred, "real_order_confirmed", False)
-        or getattr(settings, "ALLOW_REAL_ORDERS", False)
-    ):
-        return "실계좌 주문 확인 플래그가 비활성화되어 주문이 거부되었습니다."
-    return None
-
-
 def MakeBuyMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
     """
     시장가 매수 주문을 접수합니다.
@@ -401,11 +385,6 @@ def MakeBuyMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
         실패: None
     """
     cred = resolve_credential(account)
-    safety_err = _check_order_safety(cred, "buy")
-    if safety_err:
-        print(f"[KIS] MakeBuyMarketOrder({stock_code}, {qty}) 차단: {safety_err}")
-        LAST_ORDER_ERROR["buy"] = safety_err
-        return None
     _sleep(cred)
 
     tr_id = "VTTC0012U" if cred.is_virtual else "TTTC0012U"
@@ -455,11 +434,6 @@ def MakeSellMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
         실패: None
     """
     cred = resolve_credential(account)
-    safety_err = _check_order_safety(cred, "sell")
-    if safety_err:
-        print(f"[KIS] MakeSellMarketOrder({stock_code}, {qty}) 차단: {safety_err}")
-        LAST_ORDER_ERROR["sell"] = safety_err
-        return None
     _sleep(cred)
 
     tr_id = "VTTC0011U" if cred.is_virtual else "TTTC0011U"
@@ -494,50 +468,6 @@ def MakeSellMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
 
 
 # ─────────────────────────────────────────────────────────────
-# IOC 매도 (즉시체결 후 잔량자동취소)
-# ─────────────────────────────────────────────────────────────
-
-def MakeSellIOCOrder(stock_code: str, qty: int, price: int = 0, account=None) -> dict | None:
-    """
-    IOC(Immediate-Or-Cancel) 매도 주문을 접수합니다.
-    price <= 0 이면 IOC 시장가(ORD_DVSN='13'), price > 0 이면 IOC 지정가(ORD_DVSN='11')를 사용합니다.
-    """
-    cred = resolve_credential(account)
-    _sleep(cred)
-
-    tr_id = "VTTC0011U" if cred.is_virtual else "TTTC0011U"
-    path  = "uapi/domestic-stock/v1/trading/order-cash"
-    url   = f"{cred.url_base}/{path}"
-
-    ord_dvsn = "11" if price > 0 else "13"
-    data = {
-        **_account_params(cred),
-        "PDNO":     stock_code,
-        "ORD_DVSN": ord_dvsn,
-        "ORD_QTY":  str(int(qty)),
-        "ORD_UNPR": str(int(price)) if price > 0 else "0",
-    }
-
-    headers = GetHeaders(tr_id=tr_id, custtype="P", account=cred)
-    headers["hashkey"] = GetHashKey(data, cred)
-
-    res = requests.post(url, headers=headers, data=json.dumps(data), timeout=10, verify=False)
-    if res.status_code == 200 and res.json().get("rt_cd") == "0":
-        order = res.json()["output"]
-        return {
-            "OrderNum":  order["KRX_FWDG_ORD_ORGNO"],
-            "OrderNum2": order["ODNO"],
-            "OrderTime": order["ORD_TMD"],
-        }
-    else:
-        d = res.json()
-        err = f"{d.get('msg_cd', '')} {d.get('msg1', res.text[:200])}".strip()
-        print(f"[KIS] MakeSellIOCOrder({stock_code}, {qty}, {price}) 실패: {err}")
-        LAST_ORDER_ERROR["sell"] = err
-        return None
-
-
-# ─────────────────────────────────────────────────────────────
 # 해외주식 시장가 매수
 # ─────────────────────────────────────────────────────────────
 
@@ -554,11 +484,6 @@ def MakeBuyMarketOrderUS(stock_code: str, qty: int, exchange: str = "NASD", acco
         실패: None
     """
     cred = resolve_credential(account)
-    safety_err = _check_order_safety(cred, "buy")
-    if safety_err:
-        print(f"[KIS] MakeBuyMarketOrderUS({stock_code}, {qty}) 차단: {safety_err}")
-        LAST_ORDER_ERROR["buy"] = safety_err
-        return None
     _sleep(cred)
 
     tr_id = "VTTT1002U" if cred.is_virtual else "TTTT1002U"

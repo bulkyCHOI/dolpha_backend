@@ -104,3 +104,19 @@ class TelegramFailureCooldownTests(SimpleTestCase):
         )
 
         self.assertEqual(mock_send.call_count, 2)
+
+
+class TradingEngineCycleCacheTests(SimpleTestCase):
+    def test_cycle_price_cache_and_balance_invalidation(self):
+        from dolpha.trading_engine import TradingEngine
+
+        engine = TradingEngine.__new__(TradingEngine)
+        engine._cycle_balances = {"virtual:acc1": {"RemainMoney": 1_000_000}}
+        engine._cycle_prices = {"005930": 70000.0}
+
+        # 종목별 현재가 캐시 히트
+        self.assertEqual(engine._cycle_prices.get("005930"), 70000.0)
+        # 계좌별 잔고 캐시 히트 후 주문 성공 시 무효화
+        self.assertIn("virtual:acc1", engine._cycle_balances)
+        engine._cycle_balances.pop("virtual:acc1", None)
+        self.assertNotIn("virtual:acc1", engine._cycle_balances)

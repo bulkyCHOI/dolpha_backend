@@ -633,6 +633,7 @@ def start():
         day_of_week="mon-fri",   # 평일만
         hour="9-15",             # 9시~15시 (is_market_open이 15:30 이후 차단)
         minute="*",              # 매 분
+        second=7,                # 매분 07초 실행
         id="auto_trading_cycle",
         max_instances=1,         # 중복 실행 방지
         replace_existing=True,
