@@ -184,6 +184,7 @@ def GetBalance(account=None) -> dict:
 
         err = _extract_error_code(res)
         if _is_tps_exceeded(err) and attempt < max_attempts:
+            print(f"[KIS] GetBalance TPS 초과 재시도 ({attempt}/{max_attempts}): {err}")
             time.sleep(1.0 * attempt)
             continue
         raise RuntimeError(f"GetBalance 실패: {res.status_code} — {err}")

@@ -1828,10 +1828,16 @@ class TradingEngine:
                 print(f"[{stock_name}] 매수 수량 0 — 투자금액 부족: {amount:,.0f}원")
                 return False
 
-            # 주문 직전 실시간 가용현금 재검증 — 호출부(run_trading_cycle)가 사이클 내
-            # 누적 소진액을 추적하지만, 이 함수 자체를 최종 방어선으로 한 번 더 확인한다.
+            # 주문 직전 실시간 가용현금 재검증 — 사이클 내 캐시가 있으면 재사용하고,
+            # 주문 성공 후 캐시를 무효화해 연속 매수 시에만 실시간 재조회한다.
             try:
-                remain_cash = float(KIS.GetBalance(self._credential_for(config))["RemainMoney"])
+                cred = self._credential_for(config)
+                account_key = cred.token_cache_key
+                cached_bal = getattr(self, "_cycle_balances", {}).get(account_key)
+                if cached_bal is not None:
+                    remain_cash = float(cached_bal["RemainMoney"])
+                else:
+                    remain_cash = float(KIS.GetBalance(cred)["RemainMoney"])
             except Exception as e:
                 print(f"[{stock_name}] 실시간 잔고 재확인 실패: {e} — 매수 취소")
                 return False
@@ -1924,6 +1930,9 @@ class TradingEngine:
                     ordered_at      = tz.now(),
                     filled_at       = tz.now(),
                 )
+
+                # 매수 주문 성공 시 해당 계좌의 사이클 잔고 캐시 무효화
+                getattr(self, "_cycle_balances", {}).pop(account_key, None)
 
                 # 아래 부가 작업은 실패해도 '체결 기록'을 무효로 만들면 안 된다.
                 # 예외가 atomic 블록을 빠져나가면 방금 만든 TradeEntry 까지 롤백되어
@@ -3332,6 +3341,7 @@ class TradingEngine:
         balances, holdings_by_account = self._load_account_snapshots()
         # 신규 진입 게이트의 '당일 실현손실 % 한도'가 계좌 확정원금을 참조한다
         self._cycle_balances = balances
+        self._cycle_prices = {}
         if not balances:
             print("[TradingEngine] 사용 가능한 계좌 잔고 없음 — 종료")
             return
@@ -3386,9 +3396,13 @@ class TradingEngine:
 
                 # 종목 레벨 캐시: GetCurrentPrice 1회 호출 후 재사용
                 try:
-                    current_price = float(
-                        KIS.GetCurrentPrice(config.stock_code, self._credential_for(config))
-                    )
+                    if config.stock_code in self._cycle_prices:
+                        current_price = self._cycle_prices[config.stock_code]
+                    else:
+                        current_price = float(
+                            KIS.GetCurrentPrice(config.stock_code, self._credential_for(config))
+                        )
+                        self._cycle_prices[config.stock_code] = current_price
                 except Exception as e:
                     self._handle_price_fetch_failure(config, e)
                     continue
