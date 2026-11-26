@@ -646,6 +646,7 @@ def start():
         day_of_week="mon-fri",
         hour="9-15",
         minute="*",              # 매 분 (is_market_open이 15:30 이후 차단)
+        second=20,               # auto_trading_cycle(00초)과 KIS API 동시 호출 충돌 방지
         id="theme_surge_scan",
         max_instances=1,
         replace_existing=True,

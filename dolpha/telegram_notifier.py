@@ -9,6 +9,7 @@ trading_engine의 매수/매도 체결 시 텔레그램으로 실시간 알림�
 import logging
 import os
 import threading
+import time
 from datetime import datetime
 
 import requests
@@ -246,8 +247,27 @@ def notify_partial_sell_async(stock_name, stock_code, sell_qty, holding_qty, pri
         price, avg_price, profit_loss, profit_loss_pct, sell_pct, reason, _get_is_virtual(user, config.strategy_type), timestamp))
 
 
+FAILURE_COOLDOWN_SECONDS = 300.0
+_failure_cooldown_lock = threading.Lock()
+_last_failure_sent: dict[tuple[str, str, str], float] = {}
+
+
+def _should_suppress_failure(order_type: str, stock_code: str, error_msg: str) -> bool:
+    """동일 실패 알림이 쿨다운(기본 300초) 내에 반복 전송되는 것을 억제합니다."""
+    key = (order_type, stock_code, error_msg)
+    now = time.monotonic()
+    with _failure_cooldown_lock:
+        last = _last_failure_sent.get(key)
+        if last is not None and (now - last) < FAILURE_COOLDOWN_SECONDS:
+            return True
+        _last_failure_sent[key] = now
+        return False
+
+
 def notify_failure_async(order_type, stock_name, stock_code, error_msg, user, config, timestamp=None):
-    """주문 실패 알림 전송."""
+    """주문 실패 알림 전송 (동일 오류 반복 폭주 억제 포함)."""
+    if _should_suppress_failure(order_type, stock_code, error_msg):
+        return
     _send_with_builder(lambda: format_failure(order_type, stock_name, stock_code, error_msg,
         _get_is_virtual(user, config.strategy_type), timestamp))
 

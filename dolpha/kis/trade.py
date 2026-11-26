@@ -21,6 +21,7 @@ KIS 국내주식 거래 API 모듈
     CancelOrder(order_no, org_no, account)         미체결 잔량 취소
 """
 
+import threading
 import time
 import json
 import requests
@@ -32,15 +33,43 @@ from .auth import GetHeaders, resolve_credential
 # 내부 헬퍼
 # ─────────────────────────────────────────────────────────────
 
+_rate_limit_lock = threading.Lock()
+_last_call_ts: dict[str, float] = {}
+
+
 def _is_virtual(account=None) -> bool:
     return resolve_credential(account).is_virtual
 
 
 def _sleep(account=None) -> None:
-    """API Rate Limit 대응 (실계좌 초당 5건 / 모의 초당 2건 제한)"""
-    time.sleep(0.21)
-    if _is_virtual(account):
-        time.sleep(0.31)
+    """스레드 안전한 API Rate Limit 대응 (실계좌 초당 ~4.5건 / 모의 초당 ~1.8건 제한)."""
+    cred = resolve_credential(account)
+    min_interval = 0.55 if cred.is_virtual else 0.22
+    bucket_key = cred.url_base
+
+    with _rate_limit_lock:
+        now = time.monotonic()
+        last = _last_call_ts.get(bucket_key, 0.0)
+        wait = min_interval - (now - last)
+        if wait > 0:
+            time.sleep(wait)
+        _last_call_ts[bucket_key] = time.monotonic()
+
+
+def _extract_error_code(res) -> str:
+    """KIS HTTP 응답에서 에러 코드(msg_cd) 또는 HTTP 상태 문자열을 추출합니다."""
+    try:
+        data = res.json()
+        msg_cd = data.get("msg_cd", "")
+        msg1 = data.get("msg1", "")
+        return f"{msg_cd} {msg1}".strip() if msg1 else (msg_cd or f"HTTP {res.status_code}")
+    except ValueError:
+        return f"HTTP {res.status_code}"
+
+
+def _is_tps_exceeded(err_text: str) -> bool:
+    """초당 거래건수(TPS) 초과 에러 여부 판별."""
+    return any(k in err_text for k in ("EGW00215", "EGW00201", "40010000", "초당", "건수초과", "거래건수"))
 
 
 def _account_params(account=None) -> dict:
@@ -121,36 +150,42 @@ def GetBalance(account=None) -> dict:
         "CTX_AREA_NK100": "",
     }
 
-    res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
-    if res.status_code == 200 and res.json().get("rt_cd") == "0":
-        result = res.json()["output2"][0]
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        _sleep(cred)
+        res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
+        if res.status_code == 200 and res.json().get("rt_cd") == "0":
+            result = res.json()["output2"][0]
 
-        stock_money  = float(result["scts_evlu_amt"])
-        stock_rev    = float(result["evlu_pfls_smtl_amt"])
-        total_money  = float(result["tot_evlu_amt"])
-        cash         = float(result["dnca_tot_amt"])
-        stock_cost   = float(result.get("pchs_amt_smtl_amt", 0))
+            stock_money  = float(result["scts_evlu_amt"])
+            stock_rev    = float(result["evlu_pfls_smtl_amt"])
+            total_money  = float(result["tot_evlu_amt"])
+            cash         = float(result["dnca_tot_amt"])
+            stock_cost   = float(result.get("pchs_amt_smtl_amt", 0))
 
-        # 예수금이 0이거나 전일 기준 총평가금액이 더 정확한 경우 교체
-        if cash == 0 or total_money == stock_money:
-            total_money = float(result["bfdy_tot_asst_evlu_amt"])
+            # 예수금이 0이거나 전일 기준 총평가금액이 더 정확한 경우 교체
+            if cash == 0 or total_money == stock_money:
+                total_money = float(result["bfdy_tot_asst_evlu_amt"])
 
-        remain_money = total_money - stock_money
-        if remain_money == 0:
-            remain_money = cash
+            remain_money = total_money - stock_money
+            if remain_money == 0:
+                remain_money = cash
 
-        # 확정원금 = 예수금 + 보유주식 매수원가 합계 (미실현 손익 제외)
-        confirmed_capital = cash + stock_cost
+            # 확정원금 = 예수금 + 보유주식 매수원가 합계 (미실현 손익 제외)
+            confirmed_capital = cash + stock_cost
 
-        return {
-            "TotalMoney":       total_money,
-            "RemainMoney":      remain_money,
-            "StockMoney":       stock_money,
-            "StockRevenue":     stock_rev,
-            "ConfirmedCapital": confirmed_capital,
-        }
-    else:
-        err = res.json().get("msg_cd", res.text)
+            return {
+                "TotalMoney":       total_money,
+                "RemainMoney":      remain_money,
+                "StockMoney":       stock_money,
+                "StockRevenue":     stock_rev,
+                "ConfirmedCapital": confirmed_capital,
+            }
+
+        err = _extract_error_code(res)
+        if _is_tps_exceeded(err) and attempt < max_attempts:
+            time.sleep(1.0 * attempt)
+            continue
         raise RuntimeError(f"GetBalance 실패: {res.status_code} — {err}")
 
 
@@ -256,6 +291,8 @@ def GetMyStockList(account=None) -> list:
                     f"보유종목 조회 실패({err_code}) — 불완전한 목록"
                     f"({len(stock_list)}종목)이라 반환하지 않음"
                 )
+            if _is_tps_exceeded(err_code):
+                time.sleep(1.0 * fail_count)
 
     return stock_list
 
