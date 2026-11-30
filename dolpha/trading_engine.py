@@ -208,12 +208,12 @@ class TradingEngine:
         except Exception:  # noqa: BLE001
             pass
 
-    def _is_sell_retry_blocked(self, config: TradingConfig, max_retries: int = 5, backoff_minutes: int = 5) -> bool:
-        """연속 매도 FAILED가 상한 이상이면 재시도를 중단(또는 백오프)한다."""
+    def _is_sell_retry_blocked(self, config: TradingConfig, max_backoff_minutes: int = 30) -> bool:
+        """연속 매도 FAILED가 3회 이상이면 상한 있는 지수 백오프 동안만 대기한다(영구 차단 금지)."""
         recent_sells = list(
             TradeEntry.objects.filter(
                 user=self.user, trading_config=config, trade_type="SELL"
-            ).order_by("-created_at")[:max_retries]
+            ).order_by("-created_at")[:10]
         )
         consecutive_fails = 0
         for e in recent_sells:
@@ -221,12 +221,12 @@ class TradingEngine:
                 consecutive_fails += 1
             else:
                 break
-        if consecutive_fails >= max_retries:
+        if consecutive_fails < 3 or not recent_sells:
+            return False
+        backoff_minutes = min(max_backoff_minutes, 2 ** (consecutive_fails - 2))
+        last_fail_at = recent_sells[0].ordered_at or recent_sells[0].created_at
+        if last_fail_at and (tz.now() - last_fail_at) < timedelta(minutes=backoff_minutes):
             return True
-        if consecutive_fails >= 3 and recent_sells:
-            last_fail_at = recent_sells[0].ordered_at or recent_sells[0].created_at
-            if last_fail_at and (tz.now() - last_fail_at) < timedelta(minutes=backoff_minutes):
-                return True
         return False
 
     def _deactivate_config(self, config: TradingConfig) -> bool:
@@ -2278,8 +2278,17 @@ class TradingEngine:
 
             if self._is_sell_retry_blocked(config):
                 order_log(
-                    f"[매도재시도중단] {stock_name}({stock_code}) 연속 매도 실패 상한/백오프 도달 — 수동 확인 필요"
+                    f"[매도백오프] {stock_name}({stock_code}) 연속 매도 실패로 백오프 대기 중"
                 )
+                if not getattr(self, "_sell_backoff_notified", set()).__contains__(config.id):
+                    if not hasattr(self, "_sell_backoff_notified"):
+                        self._sell_backoff_notified = set()
+                    self._sell_backoff_notified.add(config.id)
+                    telegram_notifier.notify_failure_async(
+                        "매도", stock_name, stock_code,
+                        "연속 매도 실패로 백오프 대기 진입 (수동 확인 권장)",
+                        self.user, config, tz.now(),
+                    )
                 return False
 
             # KIS 매도 주문 (손절 IOC 옵션 또는 기본 시장가)

@@ -722,7 +722,8 @@ class PaperAccountSellLoopFixTest(TestCase):
         self.config.refresh_from_db()
         self.assertFalse(self.config.is_active)
 
-    def test_sell_retry_blocked_after_max_consecutive_failures(self):
+    def test_sell_backoff_allows_retry_after_elapsed_and_notifies_once(self):
+        from datetime import timedelta
         for _ in range(5):
             TradeEntry.objects.create(
                 user=self.user, trading_config=self.config, stock_code="006800", stock_name="미래에셋증권",
@@ -730,13 +731,36 @@ class PaperAccountSellLoopFixTest(TestCase):
                 order_quantity=652, filled_quantity=0, status="FAILED",
                 ordered_at=tz.now(),
             )
+        # 5회 연속 실패 직후: 백오프(8분) 중이므로 스킵되고, 텔레그램 알림은 1회만 발송
         with (
             patch("dolpha.trading_engine.KIS.GetCurrentPrice", return_value=25100),
             patch("dolpha.trading_engine.KIS.MakeSellMarketOrder") as mock_sell,
+            patch("dolpha.trading_engine.telegram_notifier.notify_failure_async") as mock_tg,
         ):
-            ok = self.engine.execute_sell_order(self.config, reason="손절", holding_info={"qty": 652, "avg_price": 25500.0})
-        self.assertFalse(ok)
+            ok1 = self.engine.execute_sell_order(self.config, reason="손절", holding_info={"qty": 652, "avg_price": 25500.0})
+            ok2 = self.engine.execute_sell_order(self.config, reason="손절", holding_info={"qty": 652, "avg_price": 25500.0})
+        self.assertFalse(ok1)
+        self.assertFalse(ok2)
         mock_sell.assert_not_called()
+        mock_tg.assert_called_once()
+
+        # 백오프 시간(8분) 경과 후: 영구 차단이 아니므로 손절 재시도가 나가야 함
+        latest_fail = TradeEntry.objects.filter(
+            user=self.user, trading_config=self.config, trade_type="SELL", status="FAILED"
+        ).order_by("-created_at").first()
+        latest_fail.ordered_at = tz.now() - timedelta(minutes=9)
+        latest_fail.save(update_fields=["ordered_at"])
+
+        cred = MagicMock()
+        cred.token_cache_key = "paper_acc_1"
+        with (
+            patch.object(TradingEngine, "_credential_for", return_value=cred),
+            patch("dolpha.trading_engine.KIS.GetCurrentPrice", return_value=25100),
+            patch("dolpha.trading_engine.KIS.MakeSellMarketOrder", return_value=None) as mock_sell,
+            patch("dolpha.trading_engine._pop_order_error", return_value="EGW00215"),
+        ):
+            self.engine.execute_sell_order(self.config, reason="손절", holding_info={"qty": 652, "avg_price": 25500.0})
+        mock_sell.assert_called_once()
 
     def test_reconcile_positions_no_attribute_error(self):
         cred = MagicMock()
