@@ -181,14 +181,20 @@ class TradingEngine:
         buy_qty = sum(e.filled_quantity for e in buys)
         # 청산 시 BUY는 CANCELLED로 바뀌지만 SELL은 FILLED로 남는다.
         # 현재 사이클의 첫 매수 이후 매도만 차감해야 과거 사이클 매도가 섞이지 않는다.
+        # 재주문 매도 등에서 filled_at이 누락된(None) 경우 created_at 기준으로 보완한다.
+        from django.db.models import Q
         sold_qty = (
             TradeEntry.objects.filter(
                 user=self.user,
                 trading_config=config,
                 trade_type="SELL",
                 status="FILLED",
-                filled_at__gte=buys[0].filled_at,
-            ).aggregate(total=Sum("filled_quantity"))["total"]
+            )
+            .filter(
+                Q(filled_at__gte=buys[0].filled_at)
+                | Q(filled_at__isnull=True, created_at__gte=buys[0].created_at)
+            )
+            .aggregate(total=Sum("filled_quantity"))["total"]
             or 0
         )
         net_qty = max(0, buy_qty - sold_qty)
@@ -3052,6 +3058,8 @@ class TradingEngine:
             entry.status = "CANCELLED" if cancelled_remainder else "SUBMITTED"
         else:
             entry.status = "FILLED"
+            if entry.filled_at is None:
+                entry.filled_at = tz.now()
             if filled < expected_qty:
                 notes.append(f"부분체결 {filled}/{expected_qty}주")
         if cancelled_remainder and filled < expected_qty:
@@ -3062,7 +3070,7 @@ class TradingEngine:
             entry.note = (f"{entry.note} " if entry.note else "") + " ".join(notes)
         entry.save(
             update_fields=["filled_quantity", "filled_price", "filled_amount",
-                           "status", "note", "order_quantity"]
+                           "status", "filled_at", "note", "order_quantity"]
         )
 
     def _cancel_remainder(
