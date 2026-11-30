@@ -21,6 +21,7 @@ KIS 국내주식 거래 API 모듈
     CancelOrder(order_no, org_no, account)         미체결 잔량 취소
 """
 
+from contextlib import contextmanager
 import threading
 import time
 import json
@@ -34,6 +35,7 @@ from .auth import GetHeaders, resolve_credential
 # ─────────────────────────────────────────────────────────────
 
 _rate_limit_lock = threading.Lock()
+_bucket_locks: dict[str, threading.Lock] = {}
 _last_call_ts: dict[str, float] = {}
 
 
@@ -41,19 +43,51 @@ def _is_virtual(account=None) -> bool:
     return resolve_credential(account).is_virtual
 
 
-def _sleep(account=None) -> None:
-    """스레드 안전한 API Rate Limit 대응 (실계좌 초당 ~4.5건 / 모의 초당 ~1.8건 제한)."""
-    cred = resolve_credential(account)
-    min_interval = 0.55 if cred.is_virtual else 0.22
-    bucket_key = cred.url_base
+def _bucket_key_for(cred) -> str:
+    """앱키/계좌 단위 Rate Limit 버킷 키를 반환합니다."""
+    return getattr(cred, "token_cache_key", None) or f"{cred.url_base}:{getattr(cred, 'app_key', '')}"
 
+
+def _min_interval_for(cred) -> float:
+    """계좌 유형별 최소 호출 간격(초)을 반환합니다 (응답 수신 후 기준)."""
+    # 모의투자(가상계좌): 초당 2건 제한 + 서버 수신 지연 여유 -> 1.05초
+    # 실계좌: 초당 20건(일부 TR 5건) 제한, 응답 수신 후 기준 0.22초(초당 ~4.5건 이하)
+    return 1.05 if cred.is_virtual else 0.22
+
+
+def _get_bucket_lock(bucket_key: str) -> threading.Lock:
     with _rate_limit_lock:
+        lock = _bucket_locks.get(bucket_key)
+        if lock is None:
+            lock = threading.Lock()
+            _bucket_locks[bucket_key] = lock
+        return lock
+
+
+@contextmanager
+def rate_limit(account=None):
+    """스레드 안전한 API Rate Limit 컨텍스트 매니저 (응답 수신 후 시각 갱신)."""
+    cred = resolve_credential(account)
+    min_interval = _min_interval_for(cred)
+    bucket_key = _bucket_key_for(cred)
+    bucket_lock = _get_bucket_lock(bucket_key)
+
+    with bucket_lock:
         now = time.monotonic()
         last = _last_call_ts.get(bucket_key, 0.0)
         wait = min_interval - (now - last)
         if wait > 0:
             time.sleep(wait)
-        _last_call_ts[bucket_key] = time.monotonic()
+        try:
+            yield
+        finally:
+            _last_call_ts[bucket_key] = time.monotonic()
+
+
+def _sleep(account=None) -> None:
+    """하위 호환용 Rate Limit 대기 헬퍼."""
+    with rate_limit(account):
+        pass
 
 
 def _extract_error_code(res) -> str:
@@ -103,7 +137,8 @@ def GetHashKey(data: dict, account=None) -> str:
         "appsecret": cred.app_secret,
     }
     try:
-        res = requests.post(url, headers=headers, json=data, timeout=10, verify=False)
+        with rate_limit(cred):
+            res = requests.post(url, headers=headers, json=data, timeout=10, verify=False)
         if res.status_code == 200:
             return res.json().get("HASH", "")
     except Exception as e:
@@ -130,7 +165,6 @@ def GetBalance(account=None) -> dict:
         RuntimeError: API 호출 실패 시
     """
     cred = resolve_credential(account)
-    _sleep(cred)
 
     tr_id = "VTTC8434R" if cred.is_virtual else "TTTC8434R"
     path = "uapi/domestic-stock/v1/trading/inquire-balance"
@@ -152,8 +186,8 @@ def GetBalance(account=None) -> dict:
 
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
-        _sleep(cred)
-        res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
+        with rate_limit(cred):
+            res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
         if res.status_code == 200 and res.json().get("rt_cd") == "0":
             result = res.json()["output2"][0]
 
@@ -224,7 +258,6 @@ def GetMyStockList(account=None) -> list:
     fail_count = 0
 
     while True:
-        _sleep(cred)
         headers = GetHeaders(tr_id=tr_id, custtype="P", account=cred)
         headers["tr_cont"] = tr_cont
 
@@ -241,7 +274,8 @@ def GetMyStockList(account=None) -> list:
             "CTX_AREA_NK100": nk_key,
         }
 
-        res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
+        with rate_limit(cred):
+            res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
         resp_tr_cont = res.headers.get("tr_cont", "")
         tr_cont = "N" if resp_tr_cont in ("M", "F") else ""
 
@@ -311,7 +345,6 @@ def GetCurrentPrice(stock_code: str, account=None) -> int:
         RuntimeError: API 호출 실패 시
     """
     cred = resolve_credential(account)
-    _sleep(cred)
 
     path = "uapi/domestic-stock/v1/quotations/inquire-price"
     url  = f"{cred.url_base}/{path}"
@@ -322,7 +355,8 @@ def GetCurrentPrice(stock_code: str, account=None) -> int:
         "FID_INPUT_ISCD": stock_code,
     }
 
-    res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
+    with rate_limit(cred):
+        res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
     if res.status_code == 200 and res.json().get("rt_cd") == "0":
         return int(res.json()["output"]["stck_prpr"])
     else:

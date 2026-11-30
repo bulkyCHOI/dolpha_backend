@@ -228,7 +228,11 @@ class TradingEngine:
 
         # 계좌 실제 보유 수량 확인 — 다른 전략 몫과 구분해서 확인해야 함
         try:
-            my_stocks = KIS.GetMyStockList(self._credential_for(config))
+            cred = self._credential_for(config)
+            account_key = cred.token_cache_key
+            my_stocks = getattr(self, "_cycle_holdings", {}).get(account_key)
+            if my_stocks is None:
+                my_stocks = KIS.GetMyStockList(cred)
             account_qty = self._get_account_qty_for_strategy(config, my_stocks)
             if account_qty > 0:
                 order_log(
@@ -3057,7 +3061,11 @@ class TradingEngine:
     def _sellable_qty(self, config: TradingConfig) -> int | None:
         """계좌 실보유에서 다른 전략 몫을 뺀, 이 전략이 지금 팔 수 있는 수량. 조회 실패 시 None."""
         try:
-            my_stocks = KIS.GetMyStockList(self._credential_for(config))
+            cred = self._credential_for(config)
+            account_key = cred.token_cache_key
+            my_stocks = getattr(self, "_cycle_holdings", {}).get(account_key)
+            if my_stocks is None:
+                my_stocks = KIS.GetMyStockList(cred)
             return self._get_account_qty_for_strategy(config, my_stocks)
         except Exception as e:  # noqa: BLE001
             order_log(f"[계좌조회실패] {config.stock_name}({config.stock_code}): {e}")
@@ -3564,6 +3572,7 @@ class TradingEngine:
         balances, holdings_by_account = self._load_account_snapshots()
         # 신규 진입 게이트의 '당일 실현손실 % 한도'가 계좌 확정원금을 참조한다
         self._cycle_balances = balances
+        self._cycle_holdings = holdings_by_account
         self._cycle_prices = {}
         if not balances:
             print("[TradingEngine] 사용 가능한 계좌 잔고 없음 — 종료")

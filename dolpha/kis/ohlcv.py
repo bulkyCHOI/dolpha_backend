@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
 from .auth import GetHeaders, get_url_base
+from .trade import rate_limit
 
 # KIS OHLCV API
 _PATH = "uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice"
@@ -51,7 +52,8 @@ def _fetch_page(stock_code: str, start_yyyymmdd: str, end_yyyymmdd: str, adj_ok:
         "FID_ORG_ADJ_PRC": fid_org_adj,
     }
 
-    res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
+    with rate_limit("REAL"):
+        res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
 
     if res.status_code == 200 and res.json().get("rt_cd") == "0":
         return res.json().get("output2", [])
@@ -97,7 +99,7 @@ def GetOhlcvKR(
         page_end_str   = page_end_dt.strftime("%Y%m%d")
 
         result = _fetch_page(stock_code, page_start_str, page_end_str, adj_ok)
-        time.sleep(0.21)   # API 속도 제한 대응
+        # rate_limit()이 이미 호출 간격을 제어하므로 추가 sleep 불필요
 
         added = 0
         earliest_in_page = None

@@ -12,6 +12,7 @@ import requests
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
 from .auth import GetHeaders, get_url_base
+from .trade import rate_limit
 
 _PATH = "uapi/domestic-stock/v1/quotations/inquire-price"
 _TR_ID = "FHKST01010100"
@@ -98,7 +99,8 @@ def get_sector_name(stock_code: str) -> str:
         "FID_INPUT_ISCD": stock_code,
     }
     try:
-        res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
+        with rate_limit("REAL"):
+            res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
         if res.status_code == 200 and res.json().get("rt_cd") == "0":
             return res.json().get("output", {}).get("bstp_kor_isnm", "").strip()
     except Exception:
@@ -142,7 +144,7 @@ def rebuild_company_indices() -> dict:
             print(f"  진행: {i}/{total} ({i*100//total}%)")
 
         sector_name = get_sector_name(code)
-        time.sleep(0.22)
+        # rate_limit()이 이미 호출 간격을 제어하므로 추가 sleep 불필요
 
         indices = []
 
