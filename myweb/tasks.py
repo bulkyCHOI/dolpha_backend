@@ -637,6 +637,7 @@ def start():
         id="auto_trading_cycle",
         max_instances=1,         # 중복 실행 방지
         replace_existing=True,
+        misfire_grace_time=30,   # 일시적 지연(1~30초)으로 인한 사이클 누락 방지
     )
     print("Scheduled job 'auto_trading_cycle' at every minute (09:00-15:59 Mon-Fri)")
 
@@ -647,11 +648,11 @@ def start():
         day_of_week="mon-fri",
         hour="9-15",
         minute="*",              # 매 분 (is_market_open이 15:30 이후 차단)
-        second=20,               # auto_trading_cycle(00초)과 KIS API 동시 호출 충돌 방지
+        second=50,               # auto_trading_cycle(07초 시작, 평균 ~23초)과 겹침 방지
         id="theme_surge_scan",
         max_instances=1,
         replace_existing=True,
-        misfire_grace_time=60,
+        misfire_grace_time=30,
     )
     print("Scheduled job 'theme_surge_scan' every minute (09:00-15:30 Mon-Fri)")
 

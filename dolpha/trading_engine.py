@@ -58,7 +58,7 @@ CANCEL_CONFIRM_INTERVAL_SEC = 1.0
 
 # 분봉 백필 정책
 BACKFILL_STALE_MINUTES = 3        # 마지막 분봉이 이 시간보다 낡으면 백필을 다시 시도
-MAX_BACKFILLS_PER_CYCLE = 5       # 한 사이클에서 허용할 풀 백필 횟수 (KIS 호출량 상한)
+MAX_BACKFILLS_PER_CYCLE = 2       # 한 사이클에서 허용할 풀 백필 횟수 (KIS 호출량·사이클 지연 상한)
 
 
 class NetPosition(NamedTuple):
