@@ -762,6 +762,32 @@ class PaperAccountSellLoopFixTest(TestCase):
             self.engine.execute_sell_order(self.config, reason="손절", holding_info={"qty": 652, "avg_price": 25500.0})
         mock_sell.assert_called_once()
 
+    def test_net_position_counts_filled_sell_with_null_filled_at(self):
+        TradeEntry.objects.create(
+            user=self.user, trading_config=self.config, stock_code="006800", stock_name="미래에셋증권",
+            trade_type="SELL", entry_type="STOP_LOSS",
+            order_quantity=1072, filled_quantity=1072, status="FILLED",
+            ordered_at=tz.now(), filled_at=None,
+        )
+        pos = self.engine._config_net_position(self.config)
+        self.assertEqual(pos.qty, 0)
+
+    def test_write_fill_sets_filled_at_when_missing(self):
+        entry = TradeEntry.objects.create(
+            user=self.user, trading_config=self.config, stock_code="006800", stock_name="미래에셋증권",
+            trade_type="SELL", entry_type="STOP_LOSS",
+            order_quantity=351, filled_quantity=0, status="SUBMITTED",
+            ordered_at=tz.now(), filled_at=None,
+        )
+        TradingEngine._write_fill(
+            entry,
+            {"filled_qty": 351, "avg_price": 25100, "filled_amount": 351 * 25100},
+            expected_qty=351,
+        )
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, "FILLED")
+        self.assertIsNotNone(entry.filled_at)
+
     def test_reconcile_positions_no_attribute_error(self):
         cred = MagicMock()
         cred.token_cache_key = "paper_acc_1"
