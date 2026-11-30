@@ -5,14 +5,17 @@ TradeEntry DB + KIS 실계좌 데이터를 합산하여 stock_code 키 딕셔너
 avg_price는 KIS 실계좌 기준값을 우선 사용합니다.
 """
 
+import logging
 from datetime import date as date_type
 
-from ninja import Router
+from django.db.models import Q, Sum
 from django.http import JsonResponse
+from ninja import Router
 
 from .api_mypage_ninja import get_authenticated_user
 from myweb.models import TradeEntry, TradingConfig, TradingDefaults, StockAnalysis, Company, DailyAccountSnapshot
 
+logger = logging.getLogger(__name__)
 trading_status_router = Router()
 
 
@@ -62,6 +65,39 @@ def get_account_balance(request, account_id: int = None):
         return JsonResponse({"success": False, "error": str(e)}, status=500)
 
 
+def _calc_db_net_position(user, stock_code: str, buys: list) -> tuple[int, int]:
+    """종목의 DB 장부상 순수량과 평균매수가(원)를 반환합니다.
+
+    _config_net_position 규칙과 동일하게 현재 사이클 첫 매수 이후
+    체결 매도(SELL, FILLED)를 차감하고, 평단가는 총 매수 가중평균을 사용합니다.
+    """
+    if not buys:
+        return 0, 0
+
+    buy_qty = sum(e.filled_quantity for e in buys)
+    if buy_qty <= 0:
+        return 0, 0
+
+    sold_qty = (
+        TradeEntry.objects.filter(
+            user=user,
+            stock_code=stock_code,
+            trade_type="SELL",
+            status="FILLED",
+        )
+        .filter(
+            Q(filled_at__gte=buys[0].filled_at)
+            | Q(filled_at__isnull=True, created_at__gte=buys[0].created_at)
+        )
+        .aggregate(total=Sum("filled_quantity"))["total"]
+        or 0
+    )
+    net_qty = max(0, buy_qty - sold_qty)
+    total_amount = sum(float(e.filled_price) * e.filled_quantity for e in buys)
+    avg_price = round(total_amount / buy_qty)
+    return net_qty, avg_price
+
+
 @trading_status_router.get("/trading-status")
 def get_trading_status(request):
     """
@@ -87,9 +123,10 @@ def get_trading_status(request):
         if not user:
             return JsonResponse({"error": "인증이 필요합니다."}, status=401)
 
-        # KIS 계좌 보유 현황 조회 (avg_price 정확도 향상)
+        # KIS 계좌 보유 현황 조회
         # 전략마다 계좌가 다를 수 있으므로, 사용자가 실제 쓰는 계좌들을 모두 모아 합친다.
         kis_holdings = {}
+        has_account_failure = False
         try:
             from dolpha.kis.credentials import credential_for_account
             from dolpha.kis.trade import GetMyStockList
@@ -100,7 +137,13 @@ def get_trading_status(request):
                     credential = credential_for_account(account)
                     stocks = GetMyStockList(credential)
                 except Exception as account_err:
-                    print(f"[거래상태] 계좌 '{account.name}' 조회 실패: {account_err}")
+                    has_account_failure = True
+                    logger.warning(
+                        "[거래상태] 계좌 '%s' 조회 실패: %s",
+                        account.name,
+                        account_err,
+                        exc_info=True,
+                    )
                     continue
                 for s in stocks:
                     code = s["StockCode"]
@@ -112,8 +155,9 @@ def get_trading_status(request):
                         "profit_loss_rate": float(s["StockRevenueRate"]),
                         "stock_name": s["StockName"],
                     }
-        except Exception:
-            pass  # KIS 조회 실패 시 DB 계산값으로 fallback
+        except Exception as kis_err:
+            has_account_failure = True
+            logger.error("[거래상태] KIS 계좌 목록 조회 실패: %s", kis_err, exc_info=True)
 
         # 유저 TradingDefaults (트레일링 스탑 설정)
         try:
@@ -138,8 +182,12 @@ def get_trading_status(request):
 
         strategy_labels = dict(TradingConfig.STRATEGY_TYPES)
 
-        # DB 기록이 있는 종목 + KIS에 실제 보유 중인 종목 모두 포함
-        all_codes = set(entries_by_code.keys()) | set(kis_holdings.keys())
+        # 활성 계좌 조회가 모두 성공하면 KIS 실제 잔고만 기준으로 한다.
+        # 계좌 조회가 실패한 경우에만 DB 기록 종목을 후보에 포함한다.
+        if has_account_failure:
+            all_codes = set(entries_by_code.keys()) | set(kis_holdings.keys())
+        else:
+            all_codes = set(kis_holdings.keys())
 
         # ATR 일괄 조회 (종목코드 → atr)
         atr_by_code: dict = {}
@@ -159,6 +207,8 @@ def get_trading_status(request):
             config = configs.get(code)
             kis = kis_holdings.get(code, {})
 
+            db_net_qty, db_avg_price = _calc_db_net_position(user, code, entries)
+
             # KIS 보유 수량/평단가 우선
             if kis and kis["qty"] > 0:
                 total_qty = kis["qty"]
@@ -167,16 +217,23 @@ def get_trading_status(request):
                 profit_loss_amount = kis.get("profit_loss_amount")
                 profit_loss_rate = kis.get("profit_loss_rate")
                 stock_name_kis = kis.get("stock_name")
-            elif entries:
-                total_qty = sum(e.filled_quantity for e in entries)
-                if total_qty <= 0:
-                    continue
-                total_amount = sum(float(e.filled_price) * e.filled_quantity for e in entries)
-                avg_price = round(total_amount / total_qty)
+                source = "kis"
+                quantity_mismatch = db_net_qty != total_qty
+                mismatch_warning = (
+                    f"DB 순수량({db_net_qty}주)과 KIS 실제 잔고({total_qty}주)가 일치하지 않습니다."
+                    if quantity_mismatch
+                    else None
+                )
+            elif has_account_failure and db_net_qty > 0:
+                total_qty = db_net_qty
+                avg_price = db_avg_price
                 current_price = None
                 profit_loss_amount = None
                 profit_loss_rate = None
                 stock_name_kis = None
+                source = "db_fallback"
+                quantity_mismatch = False
+                mismatch_warning = None
             else:
                 continue
 
@@ -348,9 +405,16 @@ def get_trading_status(request):
                 "atr": atr,
                 "entry_slots": entry_slots,
                 "staged_exit_info": staged_exit_info,
+                "source": source,
+                "quantity_mismatch": quantity_mismatch,
+                "mismatch_warning": mismatch_warning,
             }
 
-        return JsonResponse({"success": True, "data": data})
+        return JsonResponse({
+            "success": True,
+            "data": data,
+            "has_db_fallback": has_account_failure,
+        })
 
     except Exception as e:
         return JsonResponse({"success": False, "error": str(e)}, status=500)
