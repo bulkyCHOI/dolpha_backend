@@ -76,6 +76,34 @@ def _pop_order_error(side: str) -> str:
     return KIS.LAST_ORDER_ERROR.pop(side, "")
 
 
+import threading
+
+_SNAPSHOT_ALERT_LOCK = threading.Lock()
+_SNAPSHOT_ALERT_COUNTS: dict[tuple[str, str], int] = {}
+_SNAPSHOT_ALERT_THRESHOLD = 3
+
+
+def _record_snapshot_failure(account_key: str, kind: str, msg: str) -> None:
+    """계좌·종류별 연속 실패 횟수를 기록하고, 임계치(3회) 도달 시 1회 알림을 발송합니다."""
+    with _SNAPSHOT_ALERT_LOCK:
+        state_key = (account_key, kind)
+        count = _SNAPSHOT_ALERT_COUNTS.get(state_key, 0) + 1
+        _SNAPSHOT_ALERT_COUNTS[state_key] = count
+    if count == _SNAPSHOT_ALERT_THRESHOLD:
+        telegram_notifier.notify_alert_async(kind, msg)
+
+
+def _record_snapshot_recovery(account_key: str, kind: str, account_name: str) -> None:
+    """조회 성공 시 실패 카운터를 초기화하고, 알림이 발송됐던 상태면 회복 알림을 1회 보냅니다."""
+    with _SNAPSHOT_ALERT_LOCK:
+        prev = _SNAPSHOT_ALERT_COUNTS.pop((account_key, kind), 0)
+    if prev >= _SNAPSHOT_ALERT_THRESHOLD:
+        telegram_notifier.notify_alert_async(
+            f"{kind} 회복",
+            f"계좌 '{account_name}' {kind} 상태가 정상 회복되었습니다.",
+        )
+
+
 class TradingEngine:
     """
     사용자 1명의 TradingConfig(is_active=True) 목록을 순회하며
@@ -3608,6 +3636,7 @@ class TradingEngine:
 
             try:
                 balance = KIS.GetBalance(credential)
+                _record_snapshot_recovery(key, "잔고조회 실패", account.name)
                 if float(balance["TotalMoney"]) <= 0:
                     print(f"[TradingEngine] 계좌 '{account.name}' 잔고 부족 — 건너뜀")
                     continue
@@ -3620,15 +3649,16 @@ class TradingEngine:
             except Exception as e:
                 msg = f"계좌 '{account.name}' 잔고 조회 실패: {e}"
                 print(f"[TradingEngine] {msg}")
-                telegram_notifier.notify_alert_async("잔고조회 실패", msg)
+                _record_snapshot_failure(key, "잔고조회 실패", msg)
                 continue
 
             try:
                 holdings[key] = KIS.GetMyStockList(credential)
+                _record_snapshot_recovery(key, "보유종목 조회 실패", account.name)
             except Exception as e:
                 msg = f"계좌 '{account.name}' 보유 종목 조회 실패: {e}"
                 print(f"[TradingEngine] {msg} — 포지션 재조정 건너뜀")
-                telegram_notifier.notify_alert_async("보유종목 조회 실패", msg)
+                _record_snapshot_failure(key, "보유종목 조회 실패", msg)
 
         return balances, holdings
 
