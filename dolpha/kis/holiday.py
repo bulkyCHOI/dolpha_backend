@@ -25,6 +25,7 @@ import requests
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
 from .auth import GetHeaders, get_url_base
+from .trade import kis_get_with_retry
 
 _PATH = "uapi/domestic-stock/v1/quotations/chk-holiday"
 _TR_ID = "CTCA0903R"
@@ -138,7 +139,7 @@ def _fetch_holidays(start: date_cls) -> dict[date_cls, bool]:
         "CTX_AREA_FK": "",
     }
 
-    res = requests.get(url, headers=headers, params=params, timeout=_TIMEOUT_SEC, verify=False)
+    res = kis_get_with_retry(url, headers=headers, params=params, timeout=_TIMEOUT_SEC, account="REAL")
     if res.status_code != 200:
         raise RuntimeError(f"HTTP {res.status_code}: {res.text[:200]}")
 

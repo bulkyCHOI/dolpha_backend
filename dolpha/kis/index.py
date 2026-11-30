@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
 from .auth import GetHeaders, get_url_base
-from .trade import rate_limit
+from .trade import kis_get_with_retry, rate_limit
 
 _PATH = "uapi/domestic-stock/v1/quotations/inquire-index-daily-price"
 _TR_ID = "FHKUP03500100"
@@ -109,8 +109,7 @@ def _fetch_page(index_code: str, start_yyyymmdd: str, end_yyyymmdd: str) -> list
         "FID_ORG_ADJ_PRC": "0",
     }
 
-    with rate_limit("REAL"):
-        res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
+    res = kis_get_with_retry(url, headers=headers, params=params, timeout=15, account="REAL")
 
     if res.status_code == 200 and res.json().get("rt_cd") == "0":
         return res.json().get("output2", [])

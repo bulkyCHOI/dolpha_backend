@@ -162,7 +162,10 @@ class KisRateLimitUnifyTests(SimpleTestCase):
 
         for mod in (minute, ohlcv, index, company_index):
             src = inspect.getsource(mod)
-            self.assertIn('rate_limit("REAL")', src, f"{mod.__name__}이 rate_limit('REAL')을 사용하지 않음")
+            self.assertTrue(
+                'rate_limit("REAL")' in src or 'account="REAL"' in src,
+                f"{mod.__name__}이 rate_limit('REAL')을 사용하지 않음",
+            )
 
         v_cred = MagicMock(is_virtual=True, url_base="https://vts", app_key="v_app", token_cache_key="v:v_app")
         r_cred = MagicMock(is_virtual=False, url_base="https://real", app_key="r_app", token_cache_key="r:r_app")

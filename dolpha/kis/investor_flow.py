@@ -21,6 +21,9 @@ _TIMEOUT = 15
 _TOP_N = 5  # 회원사 매도/매수 상위 노출 개수
 
 
+from .trade import kis_get_with_retry
+
+
 def _base() -> str:
     return get_url_base("REAL")
 
@@ -28,12 +31,12 @@ def _base() -> str:
 def _call(path: str, tr_id: str, params: dict, label: str):
     """KIS quotations 엔드포인트를 호출하고 `output` 값을 그대로 반환한다."""
     url = f"{_base()}/uapi/domestic-stock/v1/quotations/{path}"
-    res = requests.get(
+    res = kis_get_with_retry(
         url,
         headers=GetHeaders(tr_id=tr_id, mode="REAL"),
         params=params,
         timeout=_TIMEOUT,
-        verify=False,
+        account="REAL",
     )
     try:
         data = res.json()

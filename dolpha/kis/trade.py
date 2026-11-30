@@ -90,6 +90,38 @@ def _sleep(account=None) -> None:
         pass
 
 
+def kis_get_with_retry(
+    url: str,
+    *,
+    headers: dict | None = None,
+    params: dict | None = None,
+    timeout: int | float = 10,
+    account=None,
+    retry_delay: float = 0.3,
+):
+    """조회성 KIS GET 호출에 대해 Timeout/ConnectionError 발생 시 1회 재시도합니다.
+
+    재시도 시에도 공용 rate_limit을 다시 거칩니다.
+    """
+    for attempt in range(2):
+        try:
+            with rate_limit(account):
+                return requests.get(
+                    url,
+                    headers=headers,
+                    params=params,
+                    timeout=timeout,
+                    verify=False,
+                )
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            if attempt == 0:
+                print(f"[KIS] GET 일시 오류 재시도 (1/1): {type(exc).__name__}")
+                if retry_delay > 0:
+                    time.sleep(retry_delay)
+                continue
+            raise
+
+
 def _extract_error_code(res) -> str:
     """KIS HTTP 응답에서 에러 코드(msg_cd) 또는 HTTP 상태 문자열을 추출합니다."""
     try:
@@ -186,8 +218,7 @@ def GetBalance(account=None) -> dict:
 
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
-        with rate_limit(cred):
-            res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
+        res = kis_get_with_retry(url, headers=headers, params=params, timeout=10, account=cred)
         if res.status_code == 200 and res.json().get("rt_cd") == "0":
             result = res.json()["output2"][0]
 
@@ -274,8 +305,7 @@ def GetMyStockList(account=None) -> list:
             "CTX_AREA_NK100": nk_key,
         }
 
-        with rate_limit(cred):
-            res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
+        res = kis_get_with_retry(url, headers=headers, params=params, timeout=10, account=cred)
         resp_tr_cont = res.headers.get("tr_cont", "")
         tr_cont = "N" if resp_tr_cont in ("M", "F") else ""
 
@@ -355,8 +385,7 @@ def GetCurrentPrice(stock_code: str, account=None) -> int:
         "FID_INPUT_ISCD": stock_code,
     }
 
-    with rate_limit(cred):
-        res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
+    res = kis_get_with_retry(url, headers=headers, params=params, timeout=10, account=cred)
     if res.status_code == 200 and res.json().get("rt_cd") == "0":
         return int(res.json()["output"]["stck_prpr"])
     else:
@@ -670,12 +699,12 @@ def GetOrderFill(
     }
 
     try:
-        res = requests.get(
+        res = kis_get_with_retry(
             url,
             headers=GetHeaders(tr_id=tr_id, custtype="P", account=cred),
             params=params,
             timeout=10,
-            verify=False,
+            account=cred,
         )
         body = res.json()
     except Exception as e:  # noqa: BLE001 — 네트워크·JSON 오류 모두 '알 수 없음'
