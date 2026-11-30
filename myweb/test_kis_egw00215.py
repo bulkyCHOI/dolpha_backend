@@ -120,3 +120,38 @@ class TradingEngineCycleCacheTests(SimpleTestCase):
         self.assertIn("virtual:acc1", engine._cycle_balances)
         engine._cycle_balances.pop("virtual:acc1", None)
         self.assertNotIn("virtual:acc1", engine._cycle_balances)
+
+
+class KisRateLimitUnifyTests(SimpleTestCase):
+    """공용 rate_limit() 간격 계산, 응답 후 갱신, 우회 경로 없음 검증."""
+
+    def test_min_interval_virtual_and_real(self):
+        from dolpha.kis import trade
+
+        v_cred = MagicMock(is_virtual=True, url_base="https://vts", app_key="app1", token_cache_key="v:app1")
+        r_cred = MagicMock(is_virtual=False, url_base="https://real", app_key="app2", token_cache_key="r:app2")
+        self.assertAlmostEqual(trade._min_interval_for(v_cred), 1.05)
+        self.assertAlmostEqual(trade._min_interval_for(r_cred), 0.22)
+        self.assertEqual(trade._bucket_key_for(v_cred), "v:app1")
+
+    def test_rate_limit_updates_timestamp_after_exception(self):
+        from dolpha.kis import trade
+
+        cred = MagicMock(is_virtual=True, url_base="https://vts", app_key="app_err", token_cache_key="v:app_err")
+        trade._last_call_ts.pop("v:app_err", None)
+
+        with patch("dolpha.kis.trade.resolve_credential", return_value=cred):
+            with self.assertRaises(RuntimeError):
+                with trade.rate_limit(cred):
+                    raise RuntimeError("network error")
+
+        self.assertIn("v:app_err", trade._last_call_ts)
+
+    def test_no_hardcoded_sleep_bypass_in_kis_modules(self):
+        import inspect
+        from dolpha.kis import minute, ohlcv, index, company_index
+
+        for mod in (minute, ohlcv, index, company_index):
+            src = inspect.getsource(mod)
+            self.assertNotIn("time.sleep(0.2", src, f"{mod.__name__}에 고정 sleep 우회 잔존")
+            self.assertIn("rate_limit", src, f"{mod.__name__}에 공용 rate_limit 미사용")

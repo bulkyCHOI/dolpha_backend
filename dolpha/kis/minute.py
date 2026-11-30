@@ -26,6 +26,7 @@ import requests
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
 from .auth import GetHeaders, get_url_base
+from .trade import rate_limit
 
 _PATH = "uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice"
 _TR_ID = "FHKST03010200"
@@ -67,7 +68,8 @@ def GetMinuteOhlcvKR(stock_code: str, end_hhmmss: Optional[str] = None) -> list[
             "FID_PW_DATA_INCU_YN": "N",  # N: 당일, Y: 전일포함
         }
 
-        res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
+        with rate_limit():
+            res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
         if res.status_code != 200:
             print(f"[KIS 분봉] HTTP {res.status_code}: {res.text[:200]}")
             break
@@ -116,7 +118,7 @@ def GetMinuteOhlcvKR(stock_code: str, end_hhmmss: Optional[str] = None) -> list[
             break
 
         # KIS API 레이트 리밋 방지 (초당 ~5회 제한)
-        time.sleep(0.22)
+        # rate_limit()이 이미 호출 간격을 제어하므로 추가 sleep 불필요
 
         # 다음 페이지는 가장 이른 시각 1초 전부터 조회
         try:
@@ -164,7 +166,8 @@ def _iter_minute_pages(stock_code: str, end_hhmmss: Optional[str] = None) -> Ite
             "FID_PW_DATA_INCU_YN": "Y",  # 전일 포함 → 장 전에도 전 거래일 데이터 조회 가능
         }
 
-        res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
+        with rate_limit():
+            res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
         if res.status_code != 200:
             break
 
@@ -228,7 +231,7 @@ def _iter_minute_pages(stock_code: str, end_hhmmss: Optional[str] = None) -> Ite
         if earliest_hhmmss <= _REGULAR_START:
             break
 
-        time.sleep(0.22)
+        # rate_limit()이 이미 호출 간격을 제어하므로 추가 sleep 불필요
 
         try:
             h, m, s = int(earliest_hhmmss[:2]), int(earliest_hhmmss[2:4]), int(earliest_hhmmss[4:6])
