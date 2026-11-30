@@ -52,7 +52,8 @@ class LedgerReconcileTests(SimpleTestCase):
         engine._credential_for = MagicMock(
             return_value=SimpleNamespace(token_cache_key="acct_1")
         )
-        engine._db_net_holding = MagicMock(return_value={"qty": 10})
+        from dolpha.trading_engine import NetPosition
+        engine._config_net_position = MagicMock(return_value=NetPosition(qty=10, avg_price=0.0))
         engine._reconcile_partial_fills = MagicMock()
         engine._deactivate_config = MagicMock()
         engine._warn_orphan_positions = MagicMock()

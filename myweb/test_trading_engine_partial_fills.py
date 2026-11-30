@@ -678,3 +678,71 @@ class RefetchSellProfitLossTest(TestCase):
         # 30주 × (567,583 - 568,739) ≈ -34,680
         self.assertAlmostEqual(float(entry.profit_loss), 17027500 - 568739 * 30, delta=1)
         self.assertAlmostEqual(entry.profit_loss_percent, -0.2033, places=2)
+
+
+class PaperAccountSellLoopFixTest(TestCase):
+    """40240000 무한 매도 루프 및 사이클 캐시 무효화 수정 검증"""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="sellloop_user", password="pw")
+        self.config = TradingConfig.objects.create(
+            user=self.user, stock_code="006800", stock_name="미래에셋증권",
+            strategy_type="THEME_SURGE", is_active=True,
+        )
+        TradeEntry.objects.create(
+            user=self.user, trading_config=self.config, stock_code="006800", stock_name="미래에셋증권",
+            trade_type="BUY", entry_type="INITIAL", order_no="17714",
+            order_quantity=1072, filled_quantity=1072, filled_price=Decimal("25500"),
+            filled_amount=Decimal("27336000"), status="FILLED",
+            ordered_at=tz.now(), filled_at=tz.now(),
+        )
+        self.engine = TradingEngine(self.user)
+
+    def test_invalidate_cycle_holdings(self):
+        cred = MagicMock()
+        cred.token_cache_key = "paper_acc_1"
+        self.engine._cycle_holdings = {"paper_acc_1": [{"StockCode": "006800", "StockAmt": 1072}]}
+        with patch.object(TradingEngine, "_credential_for", return_value=cred):
+            self.engine._invalidate_cycle_holdings(self.config)
+        self.assertNotIn("paper_acc_1", self.engine._cycle_holdings)
+
+    def test_40240000_reconciles_and_deactivates_when_balance_zero(self):
+        cred = MagicMock()
+        cred.token_cache_key = "paper_acc_1"
+        self.engine._cycle_holdings = {"paper_acc_1": [{"StockCode": "006800", "StockAmt": 652}]}
+        with (
+            patch.object(TradingEngine, "_credential_for", return_value=cred),
+            patch("dolpha.trading_engine.KIS.GetCurrentPrice", return_value=25100),
+            patch("dolpha.trading_engine.KIS.MakeSellMarketOrder", return_value=None),
+            patch("dolpha.trading_engine.KIS.GetMyStockList", return_value=[]),
+            patch("dolpha.trading_engine._pop_order_error", return_value="40240000 모의투자 잔고내역이 없습니다."),
+        ):
+            ok = self.engine.execute_sell_order(self.config, reason="손절", holding_info={"qty": 652, "avg_price": 25500.0})
+        self.assertFalse(ok)
+        self.config.refresh_from_db()
+        self.assertFalse(self.config.is_active)
+
+    def test_sell_retry_blocked_after_max_consecutive_failures(self):
+        for _ in range(5):
+            TradeEntry.objects.create(
+                user=self.user, trading_config=self.config, stock_code="006800", stock_name="미래에셋증권",
+                trade_type="SELL", entry_type="STOP_LOSS",
+                order_quantity=652, filled_quantity=0, status="FAILED",
+                ordered_at=tz.now(),
+            )
+        with (
+            patch("dolpha.trading_engine.KIS.GetCurrentPrice", return_value=25100),
+            patch("dolpha.trading_engine.KIS.MakeSellMarketOrder") as mock_sell,
+        ):
+            ok = self.engine.execute_sell_order(self.config, reason="손절", holding_info={"qty": 652, "avg_price": 25500.0})
+        self.assertFalse(ok)
+        mock_sell.assert_not_called()
+
+    def test_reconcile_positions_no_attribute_error(self):
+        cred = MagicMock()
+        cred.token_cache_key = "paper_acc_1"
+        with patch.object(TradingEngine, "_credential_for", return_value=cred):
+            diffs = self.engine._reconcile_positions({"paper_acc_1": []})
+        self.assertEqual(len(diffs), 1)
+        self.config.refresh_from_db()
+        self.assertFalse(self.config.is_active)

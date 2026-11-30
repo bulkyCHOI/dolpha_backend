@@ -197,6 +197,38 @@ class TradingEngine:
         avg_price = total_amount / buy_qty if buy_qty > 0 else 0.0
         return NetPosition(net_qty, avg_price)
 
+    def _invalidate_cycle_holdings(self, config: TradingConfig) -> None:
+        """매도 주문/체결 후 해당 계좌의 사이클 보유종목 캐시를 무효화한다."""
+        cycle_holdings = getattr(self, "_cycle_holdings", None)
+        if not cycle_holdings:
+            return
+        try:
+            account_key = self._credential_for(config).token_cache_key
+            cycle_holdings.pop(account_key, None)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _is_sell_retry_blocked(self, config: TradingConfig, max_retries: int = 5, backoff_minutes: int = 5) -> bool:
+        """연속 매도 FAILED가 상한 이상이면 재시도를 중단(또는 백오프)한다."""
+        recent_sells = list(
+            TradeEntry.objects.filter(
+                user=self.user, trading_config=config, trade_type="SELL"
+            ).order_by("-created_at")[:max_retries]
+        )
+        consecutive_fails = 0
+        for e in recent_sells:
+            if e.status == "FAILED":
+                consecutive_fails += 1
+            else:
+                break
+        if consecutive_fails >= max_retries:
+            return True
+        if consecutive_fails >= 3 and recent_sells:
+            last_fail_at = recent_sells[0].ordered_at or recent_sells[0].created_at
+            if last_fail_at and (tz.now() - last_fail_at) < timedelta(minutes=backoff_minutes):
+                return True
+        return False
+
     def _deactivate_config(self, config: TradingConfig) -> bool:
         """
         포지션 전량 청산 시 TradingConfig의 모든 포지션 추적 상태를 초기화합니다.
@@ -2244,6 +2276,12 @@ class TradingEngine:
                 sell_order_type = self._get_stop_loss_order_type(config)
                 self._log_stop_loss_gap(config, avg_price, current_price, reason)
 
+            if self._is_sell_retry_blocked(config):
+                order_log(
+                    f"[매도재시도중단] {stock_name}({stock_code}) 연속 매도 실패 상한/백오프 도달 — 수동 확인 필요"
+                )
+                return False
+
             # KIS 매도 주문 (손절 IOC 옵션 또는 기본 시장가)
             if sell_order_type == "ioc":
                 result = KIS.MakeSellIOCOrder(stock_code, holding_qty, 0, self._credential_for(config))
@@ -2269,6 +2307,24 @@ class TradingEngine:
                 telegram_notifier.notify_failure_async(
                     "매도", stock_name, stock_code, err_msg, self.user, config, tz.now()
                 )
+                # 40240000 (모의투자 잔고내역 없음) 수신 시 실제 잔고 재조회 후 0이면 포지션 정리
+                if err_msg and ("40240000" in err_msg or "잔고내역이 없습니다" in err_msg):
+                    self._invalidate_cycle_holdings(config)
+                    try:
+                        cred = self._credential_for(config)
+                        my_stocks = KIS.GetMyStockList(cred)
+                        if my_stocks is not None:
+                            actual_qty = self._get_account_qty_for_strategy(config, my_stocks)
+                            if actual_qty == 0:
+                                order_log(
+                                    f"[잔고없음정리] {stock_name}({stock_code}) 40240000 수신 후 재조회 잔고=0 — 포지션 정리"
+                                )
+                                self._reconcile_partial_fills(config)
+                                with transaction.atomic():
+                                    self._deactivate_config(config)
+                                    self._update_trading_summary(config, stock_code, stock_name)
+                    except Exception as e:  # noqa: BLE001
+                        order_log(f"[잔고재조회실패] {stock_name}({stock_code}) {e}")
                 return False
 
             self.last_sell_error = ""
@@ -2337,6 +2393,8 @@ class TradingEngine:
                 current_price = fill["avg_price"] or current_price
 
             if fully_exited:
+                # 매도 체결 후 보유 캐시 무효화 — _deactivate_config가 최신 계좌 잔고를 조회하도록 함
+                self._invalidate_cycle_holdings(config)
                 # 이전 단계(분할 익절 등)에서 부분체결로 고정된 SELL 엔트리가 있으면
                 # 비활성화 전에 재조회해 보정한다 — 그렇지 않으면 config가 비활성화된
                 # 뒤로는 _reconcile_positions(활성 설정만 순회)가 다시는 못 고친다.
@@ -3170,7 +3228,7 @@ class TradingEngine:
                 continue
 
             if config.stock_code not in held_codes:
-                ledger_qty = self._db_net_holding(config)["qty"]
+                ledger_qty = self._config_net_position(config).qty
                 print(
                     f"[{config.stock_name}] 계좌에 없는 포지션 감지"
                     f" — DB 정리 후 비활성화 (장부={ledger_qty}주, 계좌=0주)"
