@@ -109,7 +109,7 @@ def _fetch_page(index_code: str, start_yyyymmdd: str, end_yyyymmdd: str) -> list
         "FID_ORG_ADJ_PRC": "0",
     }
 
-    with rate_limit():
+    with rate_limit("REAL"):
         res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
 
     if res.status_code == 200 and res.json().get("rt_cd") == "0":

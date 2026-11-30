@@ -68,7 +68,7 @@ def GetMinuteOhlcvKR(stock_code: str, end_hhmmss: Optional[str] = None) -> list[
             "FID_PW_DATA_INCU_YN": "N",  # N: 당일, Y: 전일포함
         }
 
-        with rate_limit():
+        with rate_limit("REAL"):
             res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
         if res.status_code != 200:
             print(f"[KIS 분봉] HTTP {res.status_code}: {res.text[:200]}")
@@ -166,7 +166,7 @@ def _iter_minute_pages(stock_code: str, end_hhmmss: Optional[str] = None) -> Ite
             "FID_PW_DATA_INCU_YN": "Y",  # 전일 포함 → 장 전에도 전 거래일 데이터 조회 가능
         }
 
-        with rate_limit():
+        with rate_limit("REAL"):
             res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
         if res.status_code != 200:
             break

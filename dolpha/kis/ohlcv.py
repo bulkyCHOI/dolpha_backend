@@ -52,7 +52,7 @@ def _fetch_page(stock_code: str, start_yyyymmdd: str, end_yyyymmdd: str, adj_ok:
         "FID_ORG_ADJ_PRC": fid_org_adj,
     }
 
-    with rate_limit():
+    with rate_limit("REAL"):
         res = requests.get(url, headers=headers, params=params, timeout=15, verify=False)
 
     if res.status_code == 200 and res.json().get("rt_cd") == "0":

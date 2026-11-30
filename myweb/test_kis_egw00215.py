@@ -155,3 +155,17 @@ class KisRateLimitUnifyTests(SimpleTestCase):
             src = inspect.getsource(mod)
             self.assertNotIn("time.sleep(0.2", src, f"{mod.__name__}에 고정 sleep 우회 잔존")
             self.assertIn("rate_limit", src, f"{mod.__name__}에 공용 rate_limit 미사용")
+
+    def test_data_modules_use_real_bucket_and_separate_lock(self):
+        import inspect
+        from dolpha.kis import minute, ohlcv, index, company_index, trade
+
+        for mod in (minute, ohlcv, index, company_index):
+            src = inspect.getsource(mod)
+            self.assertIn('rate_limit("REAL")', src, f"{mod.__name__}이 rate_limit('REAL')을 사용하지 않음")
+
+        v_cred = MagicMock(is_virtual=True, url_base="https://vts", app_key="v_app", token_cache_key="v:v_app")
+        r_cred = MagicMock(is_virtual=False, url_base="https://real", app_key="r_app", token_cache_key="r:r_app")
+        v_lock = trade._get_bucket_lock(trade._bucket_key_for(v_cred))
+        r_lock = trade._get_bucket_lock(trade._bucket_key_for(r_cred))
+        self.assertIsNot(v_lock, r_lock)

@@ -99,7 +99,7 @@ def get_sector_name(stock_code: str) -> str:
         "FID_INPUT_ISCD": stock_code,
     }
     try:
-        with rate_limit():
+        with rate_limit("REAL"):
             res = requests.get(url, headers=headers, params=params, timeout=10, verify=False)
         if res.status_code == 200 and res.json().get("rt_cd") == "0":
             return res.json().get("output", {}).get("bstp_kor_isnm", "").strip()
