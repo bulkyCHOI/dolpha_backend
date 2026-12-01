@@ -614,6 +614,94 @@ class CommonRiskManagementTest(TestCase):
         self.assertEqual(entry2.stop_price, Decimal("51000.00"))
 
 
+class SellRetryProfitLossTests(TestCase):
+    """부분체결->잔량취소->재주문 매도 시 손익 기록, 요약 일치, 알림 총량 검증."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="retry_pl_user", password="pw")
+        self.config = TradingConfig.objects.create(
+            user=self.user,
+            stock_code="402340",
+            stock_name="SK스퀘어",
+            strategy_type="THEME_SURGE",
+            trading_mode="turtle",
+            is_active=True,
+        )
+        TradeEntry.objects.create(
+            user=self.user,
+            trading_config=self.config,
+            stock_code="402340",
+            stock_name="SK스퀘어",
+            trade_type="BUY",
+            entry_type="INITIAL",
+            order_no="B1",
+            order_quantity=100,
+            filled_quantity=100,
+            filled_price=Decimal("50000"),
+            filled_amount=Decimal("5000000"),
+            status="FILLED",
+            ordered_at=tz.now(),
+            filled_at=tz.now(),
+        )
+        with patch("dolpha.trading_engine.TradingEngine._reconcile_positions"):
+            self.engine = TradingEngine(self.user)
+        self.engine._credential_for = MagicMock(return_value=MagicMock(token_cache_key="k1"))
+
+    def test_partial_fill_and_retry_records_profit_loss_and_notifies_total(self):
+        # 1차 매도: 100주 주문 -> 40주 @ 52,000원 체결, 60주 잔량
+        # 재주문: 60주 주문 -> 60주 @ 53,000원 체결
+        # 총 매도금액 = 40*52000 + 60*53000 = 2,080,000 + 3,180,000 = 5,260,000
+        # 총 매수금액 = 100*50000 = 5,000,000 -> 총 손익 = +260,000 (+5.20%)
+        # 가중평균 매도가 = 52,600원
+        fills = [
+            {"filled_qty": 40, "remain_qty": 60, "avg_price": 52000.0, "filled_amount": 2080000.0, "cancelled": False},
+            {"filled_qty": 40, "remain_qty": 60, "avg_price": 52000.0, "filled_amount": 2080000.0, "cancelled": True},
+            {"filled_qty": 60, "remain_qty": 0, "avg_price": 53000.0, "filled_amount": 3180000.0, "cancelled": False},
+        ]
+        order_results = [{"OrderNum2": "S1"}, {"OrderNum2": "S2"}]
+
+        with patch("dolpha.trading_engine.KIS.MakeSellMarketOrder", side_effect=order_results), \
+             patch("dolpha.trading_engine.KIS.GetOrderFill", side_effect=fills), \
+             patch("dolpha.trading_engine.KIS.CancelOrder", return_value={"IsSuccess": True}), \
+             patch.object(self.engine, "_sellable_qty", return_value=60), \
+             patch.object(self.engine, "_deactivate_config", return_value=True), \
+             patch("dolpha.trading_engine.telegram_notifier.notify_sell_async") as mock_notify:
+            ok = self.engine.execute_sell_order(
+                self.config,
+                reason="익절",
+                current_price=52000.0,
+                holding_info={"qty": 100, "avg_price": 50000.0},
+            )
+
+        self.assertTrue(ok)
+        sells = list(
+            TradeEntry.objects.filter(
+                trading_config=self.config, trade_type="SELL", status="FILLED"
+            ).order_by("id")
+        )
+        self.assertEqual(len(sells), 2)
+        self.assertIsNotNone(sells[0].profit_loss)
+        self.assertIsNotNone(sells[1].profit_loss)
+        self.assertEqual(float(sells[0].profit_loss), 80000.0)
+        self.assertEqual(float(sells[1].profit_loss), 180000.0)
+
+        summary = TradingSummary.objects.get(user=self.user, stock_code="402340")
+        self.assertEqual(summary.final_status, "CLOSED")
+        self.assertEqual(
+            int(sum(float(s.profit_loss) for s in sells)),
+            summary.total_profit_loss,
+        )
+
+        mock_notify.assert_called_once()
+        args = mock_notify.call_args[0]
+        # (stock_name, stock_code, qty, price, avg_price, pl, pl_pct, reason, remain_qty, ...)
+        self.assertEqual(args[2], 100)
+        self.assertAlmostEqual(args[3], 52600.0, places=2)
+        self.assertAlmostEqual(args[5], 260000.0, places=2)
+        self.assertAlmostEqual(args[6], 5.2, places=2)
+        self.assertEqual(args[8], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 
