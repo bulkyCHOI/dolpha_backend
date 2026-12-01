@@ -30,9 +30,13 @@ load_dotenv(BASE_DIR / ".env")
 SECRET_KEY = os.environ['DJANGO_SECRET_KEY']
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get('DJANGO_DEBUG', 'false').lower() in ('1', 'true', 'yes')
 
-ALLOWED_HOSTS = ["*"]
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.environ.get('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1,dolpha.ddns.net').split(',')
+    if host.strip()
+]
 
 
 # Application definition
@@ -75,6 +79,7 @@ ALLOWED_FRONTEND_ORIGINS = [
     "http://dolpha.iptime.org:3000",  # 실제 서버 도메인
     "http://dolpha.ddns.net:3000",  # KT DDNS 도메인
     "http://dolpha.ddns.net",  # KT DDNS 도메인 (포트 없음)
+    "https://dolpha.ddns.net",  # KT DDNS HTTPS 도메인
 ]
 
 # CORS 설정 - credentials를 지원하기 위해 구체적인 도메인 허용
