@@ -27,6 +27,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "dolpha.settings")
 django.setup()
 
+from dolpha.theme_surge.entry import check_theme_surge_entry  # noqa: E402
+from dolpha.theme_surge.exit_rules import PositionState, evaluate_exit  # noqa: E402
 from myweb.models import IndexOHLCV, StockMinuteOhlcv, ThemeLeaderCandidate, TradeEntry  # noqa: E402
 
 KST = pytz.timezone("Asia/Seoul")
