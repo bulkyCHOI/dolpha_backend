@@ -27,7 +27,7 @@ import time
 import json
 import requests
 
-from .auth import GetHeaders, resolve_credential
+from .auth import GetHeaders, ensure_kis_network_allowed, resolve_credential
 
 
 # ─────────────────────────────────────────────────────────────
@@ -106,6 +106,7 @@ def kis_get_with_retry(
     for attempt in range(2):
         try:
             with rate_limit(account):
+                ensure_kis_network_allowed(requests.get)
                 return requests.get(
                     url,
                     headers=headers,
@@ -170,6 +171,7 @@ def GetHashKey(data: dict, account=None) -> str:
     }
     try:
         with rate_limit(cred):
+            ensure_kis_network_allowed(requests.post)
             res = requests.post(url, headers=headers, json=data, timeout=10, verify=False)
         if res.status_code == 200:
             return res.json().get("HASH", "")
@@ -465,6 +467,7 @@ def MakeBuyMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
     headers = GetHeaders(tr_id=tr_id, custtype="P", account=cred)
     headers["hashkey"] = GetHashKey(data, cred)
 
+    ensure_kis_network_allowed(requests.post)
     res = requests.post(url, headers=headers, data=json.dumps(data), timeout=10, verify=False)
     if res.status_code == 200 and res.json().get("rt_cd") == "0":
         order = res.json()["output"]
@@ -514,6 +517,7 @@ def MakeSellMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
     headers = GetHeaders(tr_id=tr_id, custtype="P", account=cred)
     headers["hashkey"] = GetHashKey(data, cred)
 
+    ensure_kis_network_allowed(requests.post)
     res = requests.post(url, headers=headers, data=json.dumps(data), timeout=10, verify=False)
     if res.status_code == 200 and res.json().get("rt_cd") == "0":
         order = res.json()["output"]
@@ -569,6 +573,7 @@ def MakeBuyMarketOrderUS(stock_code: str, qty: int, exchange: str = "NASD", acco
     headers = GetHeaders(tr_id=tr_id, custtype="P", account=cred)
     headers["hashkey"] = GetHashKey(data, cred)
 
+    ensure_kis_network_allowed(requests.post)
     res = requests.post(url, headers=headers, data=json.dumps(data), timeout=10, verify=False)
     if res.status_code == 200 and res.json().get("rt_cd") == "0":
         order = res.json().get("output", {})
@@ -620,6 +625,7 @@ def CancelOrder(order_no: str, org_no: str = "", account=None) -> bool:
     try:
         headers = GetHeaders(tr_id=tr_id, custtype="P", account=cred)
         headers["hashkey"] = GetHashKey(data, cred)
+        ensure_kis_network_allowed(requests.post)
         res = requests.post(url, headers=headers, data=json.dumps(data), timeout=10, verify=False)
         body = res.json()
     except Exception as e:  # noqa: BLE001 — 네트워크·JSON 오류 모두 취소 실패
