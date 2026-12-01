@@ -24,6 +24,7 @@ from .api_data_status import data_status_router
 from .api_trade import trade_router
 from .api_investor_flow import investor_flow_router
 from .api_theme_surge import theme_surge_router
+from .api_darvas import darvas_router
 
 # 모든 엔드포인트는 기본적으로 승인된 사용자의 JWT를 요구한다 (공개는 auth=None으로 개별 지정)
 api = NinjaAPI(auth=ApprovedJWTAuth())
@@ -80,6 +81,9 @@ api.add_router("/", investor_flow_router)
 
 # 급등테마주 전략 API 라우터 추가
 api.add_router("/theme-surge", theme_surge_router)
+
+# 다바스 박스 API 라우터 추가
+api.add_router("/darvas", darvas_router)
 
 
 NAVER_STOCK_URL = "https://polling.finance.naver.com/api/realtime/domestic/stock/{code}"
