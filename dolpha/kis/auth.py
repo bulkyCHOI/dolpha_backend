@@ -23,10 +23,33 @@ API 함수의 account 인자는 다음을 모두 받습니다.
 import hashlib
 import os
 import json
+import sys
+import unittest.mock
 import warnings
 import requests
 from dataclasses import dataclass
 from datetime import datetime
+
+
+def _is_testing() -> bool:
+    """테스트 실행 중인지 판별합니다."""
+    if "test" in sys.argv or "pytest" in sys.modules:
+        return True
+    try:
+        from django.conf import settings
+        if settings.configured and getattr(settings, "TESTING", False):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def ensure_kis_network_allowed(request_fn) -> None:
+    """테스트 실행 중 목킹되지 않은 실제 KIS 네트워크 호출을 차단합니다."""
+    if _is_testing() and not isinstance(request_fn, unittest.mock.Base):
+        raise RuntimeError(
+            "테스트 모드에서는 KIS 실제 네트워크 호출이 차단됩니다. (requests 목킹 필요)"
+        )
 
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
@@ -159,6 +182,7 @@ def MakeToken(account=None) -> str:
         "appsecret": cred.app_secret,
     }
 
+    ensure_kis_network_allowed(requests.post)
     res = requests.post(url, headers=headers, json=body, timeout=10, verify=False)
     if res.status_code != 200:
         raise RuntimeError(

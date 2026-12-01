@@ -8,6 +8,7 @@ trading_engine의 매수/매도 체결 시 텔레그램으로 실시간 알림�
 
 import logging
 import os
+import sys
 import threading
 import time
 from datetime import datetime
@@ -21,6 +22,19 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 TELEGRAM_API_URL = "https://api.telegram.org/bot{}/sendMessage"
 
 _NOTIFIER_ENABLED = bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
+
+
+def _is_testing() -> bool:
+    """테스트 실행 중인지 판별합니다."""
+    if "test" in sys.argv or "pytest" in sys.modules:
+        return True
+    try:
+        from django.conf import settings
+        if settings.configured and getattr(settings, "TESTING", False):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _format_number(value: int | float | None) -> str:
@@ -151,7 +165,7 @@ def format_failure(
 
 def _send_message(message: str) -> None:
     """텔레그램 메시지 전송 (스레드 기반)."""
-    if not _NOTIFIER_ENABLED:
+    if not _NOTIFIER_ENABLED or _is_testing():
         return
 
     if len(message) > 4096:
@@ -185,7 +199,7 @@ def send_message_async(message: str) -> None:
 
 def _send_with_builder(build_fn) -> None:
     """메시지 빌더를 받아 백그라운드 스레드에서 실행 후 전송."""
-    if not _NOTIFIER_ENABLED:
+    if not _NOTIFIER_ENABLED or _is_testing():
         return
 
     def _build_and_send():

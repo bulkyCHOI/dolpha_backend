@@ -327,3 +327,24 @@ class FormatEdgeCasesTests(SimpleTestCase):
             timestamp=datetime(2026, 9, 30, 13, 0, 0)
         )
         self.assertIn("[분할매도 16.7%]", msg)
+
+
+class TestModeNetworkBlockingTest(TestCase):
+    """테스트 모드에서 텔레그램 및 KIS 실제 네트워크 호출 차단 테스트."""
+
+    def test_send_message_blocked_in_test_mode(self):
+        """테스트 모드에서는 _NOTIFIER_ENABLED가 True여도 requests.post를 호출하지 않아야 합니다."""
+        with patch.object(telegram_notifier, "_NOTIFIER_ENABLED", True), \
+             patch("dolpha.telegram_notifier.requests.post") as mock_post:
+            telegram_notifier._send_message("테스트 메시지")
+            mock_post.assert_not_called()
+
+    def test_kis_real_network_blocked_in_test_mode(self):
+        """테스트 모드에서 목킹되지 않은 KIS 네트워크 호출은 RuntimeError를 발생시켜야 합니다."""
+        import requests
+        from dolpha.kis.auth import ensure_kis_network_allowed
+
+        with self.assertRaises(RuntimeError):
+            ensure_kis_network_allowed(requests.post)
+        with self.assertRaises(RuntimeError):
+            ensure_kis_network_allowed(requests.get)
