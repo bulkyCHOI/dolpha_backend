@@ -11,6 +11,7 @@ DB 접근이나 API 호출 없이 분봉 리스트만 받아 계산하는 순수
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 from .config import (
     BREAKOUT_BUFFER_PCT,
@@ -24,7 +25,9 @@ from .config import (
     MORNING_PULLBACK_MIN_PCT,
     MORNING_PULLBACK_VOLUME_RATIO_MAX,
     PIVOT_MIN_LEFT_BARS,
+    PIVOT_RIGHT_WINDOW,
     PIVOT_WINDOW,
+    PULLBACK_MAX_BARS,
     PULLBACK_MAX_PCT,
     PULLBACK_MIN_BARS,
     PULLBACK_MIN_PCT,
@@ -64,19 +67,16 @@ class Breakout:
 
 
 def find_last_swing_high(
-    bars: list[dict], window: int = PIVOT_WINDOW, exclude_last: int = 1
-) -> SwingHigh | None:
+    bars: list[dict],
+    window: int = PIVOT_WINDOW,
+    exclude_last: int = 1,
+    right_window: Optional[int] = None,
+) -> Optional[SwingHigh]:
     """가장 최근에 확정된 스윙 고점을 찾는다.
 
-    좌우 `window` 개 봉보다 고가가 높거나 같고, 최소 한쪽보다는 확실히 높은 봉을
-    스윙 고점으로 본다. 아직 좌우 봉이 채워지지 않은 최근 `exclude_last` 개 봉은
-    확정되지 않았으므로 후보에서 제외한다.
-
-    좌측은 장 시작으로 잘려 `window` 개를 채우지 못할 수 있다. 이때 후보에서 빼면
-    장 초반(09:00~09:19)에 만들어진 고점이 그날 내내 전고점이 되지 못하므로,
-    좌측이 `PIVOT_MIN_LEFT_BARS` 개 이상이면 있는 만큼만 비교한다.
-    반면 우측은 시간이 지나면 채워지는 값이라, 다 채워지기 전에 인정하면 아직
-    확정되지 않은 고점을 전고점으로 쓰게 되므로 `window` 개를 그대로 요구한다.
+    좌측 `window` 개 봉보다 고가가 높거나 같고, 우측 확인 구간(`r_win` 이상 경과한
+    이후 확정 봉 전체)의 고가보다 확실히 높은 봉을 스윙 고점으로 본다.
+    아직 확정되지 않은 최근 `exclude_last` 개 봉은 후보에서 제외한다.
 
     Returns:
         가장 최근 스윙 고점. 없으면 None.
@@ -84,15 +84,18 @@ def find_last_swing_high(
     if not bars:
         return None
 
-    last_candidate = len(bars) - exclude_last - window
-    for i in range(last_candidate, PIVOT_MIN_LEFT_BARS - 1, -1):
-        high = bars[i]["high"]
-        left = [bars[j]["high"] for j in range(max(0, i - window), i)]
-        right = [bars[j]["high"] for j in range(i + 1, i + 1 + window)]
-        if len(left) < PIVOT_MIN_LEFT_BARS or len(right) < window:
+    r_win = right_window if right_window is not None else min(window, PIVOT_RIGHT_WINDOW)
+    last_idx = len(bars) - exclude_last - r_win
+    for i in range(last_idx, window - 1, -1):
+        cand_high = bars[i]["high"]
+        left = [bars[j]["high"] for j in range(i - window, i)]
+        right_after_peak = [
+            bars[j]["high"] for j in range(i + 1, len(bars) - exclude_last)
+        ]
+        if len(left) < window or not right_after_peak:
             continue
-        if high >= max(left) and high >= max(right) and high > min(left + right):
-            return SwingHigh(index=i, price=high)
+        if cand_high >= max(left) and cand_high > max(right_after_peak):
+            return SwingHigh(index=i, price=cand_high)
 
     return None
 
@@ -139,41 +142,48 @@ def find_morning_high(bars: list[dict], exclude_last: int = 1) -> SwingHigh | No
     return SwingHigh(index=peak_idx, price=peak_high)
 
 
-def analyze_pullback(bars: list[dict], swing: SwingHigh) -> Pullback:
+def analyze_pullback(
+    bars: list[dict], swing: SwingHigh, max_bars: int = PULLBACK_MAX_BARS
+) -> Pullback:
     """전고점 이후 구간이 눌림목 요건을 만족하는지 판정한다.
 
     요건:
-      1. 깊이  — 전고점 대비 PULLBACK_MIN_PCT ~ PULLBACK_MAX_PCT 하락
-      2. 기간  — 최소 PULLBACK_MIN_BARS 개 봉
+      1. 기간  — PULLBACK_MIN_BARS ~ max_bars(PULLBACK_MAX_BARS) 개 봉
+      2. 깊이  — 전고점 대비 PULLBACK_MIN_PCT ~ PULLBACK_MAX_PCT 하락
       3. 거래량 — 눌림 구간 평균 거래량이 직전 상승 구간보다 감소 (매물 소화)
     """
     # 현재(마지막) 봉은 돌파 판정용이므로 눌림 구간에서 제외
     pullback_bars = bars[swing.index + 1 : len(bars) - 1]
-    if len(pullback_bars) < PULLBACK_MIN_BARS:
-        return Pullback(0.0, 0.0, len(pullback_bars), 0.0, False,
-                        f"눌림 구간 부족 ({len(pullback_bars)}봉 < {PULLBACK_MIN_BARS}봉)")
+    bar_count = len(pullback_bars)
+    if bar_count < PULLBACK_MIN_BARS:
+        return Pullback(0.0, 0.0, bar_count, 0.0, False,
+                        f"눌림 구간 부족 ({bar_count}봉 < {PULLBACK_MIN_BARS}봉)")
 
     low = min(bar["low"] for bar in pullback_bars)
     if swing.price <= 0:
-        return Pullback(low, 0.0, len(pullback_bars), 0.0, False, "전고점 가격 이상")
+        return Pullback(low, 0.0, bar_count, 0.0, False, "전고점 가격 이상")
 
     depth_pct = (swing.price - low) / swing.price * 100.0
 
-    rise_bars = bars[max(0, swing.index - len(pullback_bars)) : swing.index + 1]
+    rise_bars = bars[max(0, swing.index - bar_count) : swing.index + 1]
     volume_ratio = _volume_ratio(pullback_bars, rise_bars)
 
+    if bar_count > max_bars:
+        return Pullback(low, depth_pct, bar_count, volume_ratio, False,
+                        f"눌림 장기화 ({bar_count}봉 > {max_bars}봉)")
+
     if depth_pct < PULLBACK_MIN_PCT:
-        return Pullback(low, depth_pct, len(pullback_bars), volume_ratio, False,
+        return Pullback(low, depth_pct, bar_count, volume_ratio, False,
                         f"눌림 부족 ({depth_pct:.2f}% < {PULLBACK_MIN_PCT}%)")
     if depth_pct > PULLBACK_MAX_PCT:
-        return Pullback(low, depth_pct, len(pullback_bars), volume_ratio, False,
+        return Pullback(low, depth_pct, bar_count, volume_ratio, False,
                         f"눌림 과다 ({depth_pct:.2f}% > {PULLBACK_MAX_PCT}%)")
     if volume_ratio > PULLBACK_VOLUME_RATIO_MAX:
-        return Pullback(low, depth_pct, len(pullback_bars), volume_ratio, False,
+        return Pullback(low, depth_pct, bar_count, volume_ratio, False,
                         f"눌림 구간 거래량 미감소 (비율 {volume_ratio:.2f} > {PULLBACK_VOLUME_RATIO_MAX})")
 
-    return Pullback(low, depth_pct, len(pullback_bars), volume_ratio, True,
-                    f"눌림 {depth_pct:.2f}%/{len(pullback_bars)}봉, 거래량비 {volume_ratio:.2f}")
+    return Pullback(low, depth_pct, bar_count, volume_ratio, True,
+                    f"눌림 {depth_pct:.2f}%/{bar_count}봉, 거래량비 {volume_ratio:.2f}")
 
 
 def analyze_morning_pullback(bars: list[dict], swing: SwingHigh) -> Pullback:
