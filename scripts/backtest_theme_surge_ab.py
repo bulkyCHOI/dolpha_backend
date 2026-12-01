@@ -1,9 +1,10 @@
-"""급등테마(theme_surge) 전략 A(현행 origin/main) vs B(PR #11) 백테스트 비교 및 Walk-Forward 최적화.
+"""급등테마(theme_surge) 전략 A(현행 origin/main) vs B(PR #11) 포트폴리오 백테스트 및 정확도 검증.
 
 읽기 전용 분석 스크립트:
 - 운영 DB는 읽기(SELECT)만 수행하며 쓰기 금지.
 - 텔레그램 알림/주문/서버 실행 없음.
 - 미래참조(Look-ahead bias) 없이 1분봉을 시간순으로 재생.
+- 운영 설정(동시 최대 보유 5종목, 종목당 20% 비중, 중복 진입 방지, 시장국면 필터 ON/OFF) 반영.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import math
 import os
 import sys
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 import django
@@ -23,10 +24,11 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "dolpha.settings")
 django.setup()
 
-from myweb.models import IndexOHLCV, StockMinuteOhlcv, ThemeLeaderCandidate  # noqa: E402
+from myweb.models import IndexOHLCV, StockMinuteOhlcv, ThemeLeaderCandidate, TradeEntry  # noqa: E402
 
 KST = pytz.timezone("Asia/Seoul")
 ROUND_TRIP_COST_PCT = 0.25  # 수수료 + 세금 + 슬리피지 포함 왕복 비용 (%)
+MAX_CONCURRENT_POSITIONS = 5  # CANDIDATE_MAX_DEFAULT / DEFAULT_MAX_POSITION_PCT(20%)
 
 
 @dataclass
@@ -38,6 +40,7 @@ class StrategyConfig:
     w_turnover: float = 0.0
     use_log_value: bool = False
     max_market_cap: int = 0  # 0이면 상한 없음
+    leader_top_k: int = 3    # 테마당 상위 K명 후보 편입 (LEADER_STORE_COUNT=3)
 
     # 진입 판정
     pivot_window: int = 20
@@ -52,7 +55,7 @@ class StrategyConfig:
     breakout_vol_ratio_min: float = 1.5
 
     # 분할 진입
-    entry_stages: tuple[tuple[float, float], ...] = ((0.0, 100.0),)  # (t_mult, weight_pct)
+    entry_stages: tuple[tuple[float, float], ...] = ((0.0, 100.0),)
 
     # 분할 익절 및 트레일링
     exit_stages: tuple[tuple[float, float], ...] = ((1.5, 25.0), (3.0, 35.0), (4.5, 20.0))
@@ -86,8 +89,7 @@ def _min_max_norm(values: list[float]) -> list[float]:
 
 
 def load_all_data():
-    print(">> [1/4] DB 데이터 메모리 로딩 중...")
-    # 1. 지수 데이터 (하락장 판별용: 전일 종가 < 20일 이평)
+    print(">> [1/5] DB 데이터 메모리 로딩 중...")
     bearish_map: dict[dt.date, bool] = {}
     idx_data: dict[str, list[tuple[dt.date, float]]] = {}
     for code in ("0001", "1001"):
@@ -101,7 +103,6 @@ def load_all_data():
     def _below_ma_map(rows: list[tuple[dt.date, float]], period: int = 20) -> dict[dt.date, bool]:
         res = {}
         for i in range(period, len(rows)):
-            # rows[i][0] 날짜 기준 전일(i-1)까지 20일
             prev_close = rows[i - 1][1]
             ma20 = sum(r[1] for r in rows[i - period : i]) / period
             res[rows[i][0]] = prev_close < ma20
@@ -112,7 +113,6 @@ def load_all_data():
     for d in set(k_map.keys()) & set(q_map.keys()):
         bearish_map[d] = k_map[d] and q_map[d]
 
-    # 2. 1분봉 데이터
     bars_by_key: dict[tuple[dt.date, str], list[dict]] = defaultdict(list)
     ohlcv_qs = StockMinuteOhlcv.objects.filter(
         bar_datetime__gte=dt.datetime(2026, 8, 18, 0, 0, tzinfo=pytz.UTC)
@@ -130,7 +130,6 @@ def load_all_data():
             "volume": float(row["volume"]),
         })
 
-    # 3. 테마 주도주 후보 데이터
     candidates_by_slot: dict[tuple[dt.date, dt.time, str], list[dict]] = defaultdict(list)
     cand_qs = ThemeLeaderCandidate.objects.filter(
         date__gte=dt.date(2026, 8, 18)
@@ -150,7 +149,7 @@ def select_leaders_for_config(
     cfg: StrategyConfig,
     candidates_by_slot: dict[tuple[dt.date, dt.time, str], list[dict]],
 ) -> dict[tuple[dt.date, str], tuple[dt.time, str]]:
-    """각 (날짜, 종목)별로 가장 먼저 주도주 1등으로 선정된 (시각, 종목명)을 반환."""
+    """테마당 상위 leader_top_k 후보를 선정해 최초 편입 (시각, 종목명) 반환."""
     first_selected: dict[tuple[dt.date, str], tuple[dt.time, str]] = {}
     for (d, slot_t, _theme), items in sorted(candidates_by_slot.items()):
         eligible = [s for s in items if s["price"] > 0 and s["change_rate"] >= 1.0]
@@ -176,22 +175,20 @@ def select_leaders_for_config(
             for s in eligible
         ])
 
-        best_idx = 0
-        best_score = -1.0
+        scored = []
         for idx, s in enumerate(eligible):
             sc = (
                 cfg.w_change * rate_scores[idx]
                 + cfg.w_value * val_scores[idx]
                 + cfg.w_turnover * turn_scores[idx]
             )
-            if sc > best_score:
-                best_score = sc
-                best_idx = idx
+            scored.append((sc, s))
+        scored.sort(key=lambda x: x[0], reverse=True)
 
-        winner = eligible[best_idx]
-        key = (d, winner["stock_code"])
-        if key not in first_selected or slot_t < first_selected[key][0]:
-            first_selected[key] = (slot_t, winner["stock_name"] or winner["stock_code"])
+        for _, winner in scored[: cfg.leader_top_k]:
+            key = (d, winner["stock_code"])
+            if key not in first_selected or slot_t < first_selected[key][0]:
+                first_selected[key] = (slot_t, winner["stock_name"] or winner["stock_code"])
 
     return first_selected
 
@@ -222,15 +219,21 @@ def simulate_strategy(
     candidates_by_slot: dict[tuple[dt.date, dt.time, str], list[dict]],
     date_min: Optional[dt.date] = None,
     date_max: Optional[dt.date] = None,
+    regime_filter: bool = False,
+    preselected: Optional[dict[tuple[dt.date, str], tuple[dt.time, str]]] = None,
 ) -> list[TradeRecord]:
-    selected = select_leaders_for_config(cfg, candidates_by_slot)
-    trades: list[TradeRecord] = []
+    selected = preselected if preselected is not None else select_leaders_for_config(cfg, candidates_by_slot)
+    raw_trades: list[TradeRecord] = []
 
     for (d, code), (slot_t, stock_name) in sorted(selected.items()):
         if date_min and d < date_min:
             continue
         if date_max and d > date_max:
             continue
+        is_bear = bearish_map.get(d, False)
+        if regime_filter and is_bear:
+            continue
+
         bars = bars_by_key.get((d, code))
         if not bars or len(bars) < cfg.entry_min_bars:
             continue
@@ -239,9 +242,7 @@ def simulate_strategy(
         if day_open <= 0:
             continue
 
-        # 1. 진입 탐색 (slot_t 이후 봉부터, 미래참조 없이 순차 탐색)
         entry_idx = None
-        prev_high = 0.0
         pullback_low = 0.0
 
         for idx in range(cfg.entry_min_bars - 1, len(bars) - 1):
@@ -279,7 +280,6 @@ def simulate_strategy(
             if rise_vol > 0 and (pb_vol / rise_vol) > cfg.pullback_vol_ratio_max:
                 continue
 
-            # 돌파 판정
             cur_bar = window[-1]
             req_price = s_price * (1.0 + cfg.breakout_buffer_pct / 100.0)
             if cur_bar["close"] < req_price:
@@ -291,21 +291,18 @@ def simulate_strategy(
                 continue
 
             entry_idx = idx
-            prev_high = s_price
             pullback_low = pb_low
             break
 
         if entry_idx is None:
             continue
 
-        # 2. 포지션 진입 및 청산 시뮬레이션
         init_price = bars[entry_idx]["close"]
         t_val = init_price - pullback_low
         if t_val <= 0:
             continue
 
         stop_price = pullback_low
-        # 분할 진입 상태
         first_w = cfg.entry_stages[0][1] / 100.0
         filled_weight = first_w
         total_cost = init_price * first_w
@@ -325,7 +322,6 @@ def simulate_strategy(
             b = bars[j]
             b_t = b["dt"].time()
 
-            # 강제 청산 시각 (15:20)
             if b_t >= dt.time(15, 20):
                 realized_pnl_weighted += remaining_weight * ((b["close"] - avg_price) / avg_price * 100.0)
                 remaining_weight = 0.0
@@ -334,7 +330,6 @@ def simulate_strategy(
                 last_exit_price = b["close"]
                 break
 
-            # 손절 체크 (장중 저가 기준)
             if b["low"] <= stop_price:
                 realized_pnl_weighted += remaining_weight * ((stop_price - avg_price) / avg_price * 100.0)
                 remaining_weight = 0.0
@@ -343,7 +338,6 @@ def simulate_strategy(
                 last_exit_price = stop_price
                 break
 
-            # 추가 분할 진입 체크
             still_pending = []
             for t_mult, w_pct in pending_entries:
                 add_target = init_price + t_mult * t_val
@@ -359,7 +353,6 @@ def simulate_strategy(
 
             base_p = init_price if cfg.target_price_base == "initial" else avg_price
 
-            # 분할 익절 체크
             for st_idx, (t_mult, sell_pct) in enumerate(cfg.exit_stages):
                 if st_idx in completed_exit_stages:
                     continue
@@ -376,7 +369,6 @@ def simulate_strategy(
                 last_exit_price = b["close"]
                 break
 
-            # 트레일링 스탑
             if not trailing_active:
                 if b["high"] >= base_p + cfg.trailing_start_t * t_val:
                     trailing_active = True
@@ -399,24 +391,29 @@ def simulate_strategy(
         net_pct = gross_pct - ROUND_TRIP_COST_PCT
         hold_min = (bars[exit_idx]["dt"] - bars[entry_idx]["dt"]).total_seconds() / 60.0
 
-        trades.append(TradeRecord(
-            date=d,
-            stock_code=code,
-            stock_name=stock_name,
-            entry_time=bars[entry_idx]["dt"],
-            exit_time=bars[exit_idx]["dt"],
-            entry_price=avg_price,
-            exit_price=last_exit_price,
-            net_pnl_pct=net_pct,
-            hold_minutes=hold_min,
-            exit_reason=exit_reason,
-            is_bearish=bearish_map.get(d, False),
+        raw_trades.append(TradeRecord(
+            date=d, stock_code=code, stock_name=stock_name,
+            entry_time=bars[entry_idx]["dt"], exit_time=bars[exit_idx]["dt"],
+            entry_price=avg_price, exit_price=last_exit_price,
+            net_pnl_pct=net_pct, hold_minutes=hold_min,
+            exit_reason=exit_reason, is_bearish=is_bear,
         ))
 
-    return trades
+    # 동시 최대 보유 포지션 수(MAX_CONCURRENT_POSITIONS=5) 적용
+    raw_trades.sort(key=lambda t: t.entry_time)
+    accepted: list[TradeRecord] = []
+    active_exits: list[dt.datetime] = []
+    for t in raw_trades:
+        active_exits = [et for et in active_exits if et > t.entry_time]
+        if len(active_exits) < MAX_CONCURRENT_POSITIONS:
+            accepted.append(t)
+            active_exits.append(t.exit_time)
+
+    return accepted
 
 
-def summarize_trades(trades: list[TradeRecord]) -> dict:
+def summarize_trades(trades: list[TradeRecord], position_weight: float = 0.20) -> dict:
+    """종목당 20% 비중(DEFAULT_MAX_POSITION_PCT=20%) 기준 포트폴리오 수익률 및 MDD 계산."""
     n = len(trades)
     if n == 0:
         return {
@@ -433,7 +430,7 @@ def summarize_trades(trades: list[TradeRecord]) -> dict:
     peak = 100.0
     mdd = 0.0
     for t in trades:
-        equity *= (1.0 + t.net_pnl_pct / 100.0)
+        equity *= (1.0 + (t.net_pnl_pct * position_weight) / 100.0)
         if equity > peak:
             peak = equity
         dd = (peak - equity) / peak * 100.0
@@ -451,8 +448,61 @@ def summarize_trades(trades: list[TradeRecord]) -> dict:
     }
 
 
+def validate_replay_accuracy(bearish_map, bars_by_key, candidates_by_slot):
+    print("\n>> [2/5] 실제 TradeEntry(8/25~11/19, 58라운드) 대비 재생 정확도 검증")
+    qs = TradeEntry.objects.filter(
+        trading_config__strategy_type="theme_surge",
+        status="FILLED",
+        filled_at__gte=dt.datetime(2026, 8, 25, 0, 0, tzinfo=KST),
+        filled_at__lte=dt.datetime(2026, 11, 19, 23, 59, tzinfo=KST),
+    ).order_by("filled_at")
+
+    actual_by_key: dict[tuple[dt.date, str], list] = defaultdict(list)
+    for te in qs:
+        d = te.filled_at.astimezone(KST).date()
+        actual_by_key[(d, te.stock_code)].append(te)
+
+    # 시점별 파라미터 이력 적용 (8/25~8/29 초기, 8/30~10/18 P1/P1.5, 10/19~11/19 조정)
+    cfg_p0 = StrategyConfig(name="P0", entry_min_bars=45, pullback_min_pct=1.0, pullback_vol_ratio_max=0.9)
+    cfg_p1 = StrategyConfig(name="P1", entry_min_bars=35, pullback_min_pct=0.5, pullback_vol_ratio_max=1.05)
+
+    pre_a = select_leaders_for_config(cfg_p1, candidates_by_slot)
+    tr_p0 = simulate_strategy(cfg_p0, bearish_map, bars_by_key, candidates_by_slot, dt.date(2026, 8, 25), dt.date(2026, 8, 29), preselected=pre_a)
+    tr_p1 = simulate_strategy(cfg_p1, bearish_map, bars_by_key, candidates_by_slot, dt.date(2026, 8, 30), dt.date(2026, 11, 19), preselected=pre_a)
+    sim_all = tr_p0 + tr_p1
+    sim_map = {(t.date, t.stock_code): t for t in sim_all}
+
+    matched = set(actual_by_key.keys()) & set(sim_map.keys())
+    match_rate = len(matched) / len(actual_by_key) * 100.0
+    print(f"   - 실제 TradeEntry: {len(actual_by_key)}라운드 | 시점별 재생: {len(sim_map)}라운드 | 일치: {len(matched)}건 ({match_rate:.1f}%)")
+
+    # 불일치 원인 분류
+    missing_ohlcv = 0
+    not_in_leader = 0
+    filter_rejected = 0
+    for k in actual_by_key:
+        if k in sim_map:
+            continue
+        if k not in bars_by_key:
+            missing_ohlcv += 1
+        elif k not in pre_a:
+            not_in_leader += 1
+        else:
+            filter_rejected += 1
+    print(f"   - 불일치 원인({len(actual_by_key)-len(matched)}건): 분봉누락={missing_ohlcv}건, 후보미선정={not_in_leader}건, 진입필터탈락={filter_rejected}건")
+
+
+def estimate_backfill_scope(bars_by_key, candidates_by_slot):
+    print("\n>> [3/5] 표본 확대(분봉 백필 필요량) 추정")
+    cand_keys = set((d, row["stock_code"]) for (d, _, _), items in candidates_by_slot.items() for row in items)
+    missing = [k for k in cand_keys if k not in bars_by_key]
+    print(f"   - 전체 후보 (날짜, 종목) 세트: {len(cand_keys)}개 | 분봉 보유: {len(cand_keys)-len(missing)}개 | 누락: {len(missing)}개")
+
+
 def main():
     bearish_map, bars_by_key, candidates_by_slot = load_all_data()
+    validate_replay_accuracy(bearish_map, bars_by_key, candidates_by_slot)
+    estimate_backfill_scope(bars_by_key, candidates_by_slot)
 
     cfg_a = StrategyConfig(
         name="A(현행 origin/main)",
@@ -463,7 +513,6 @@ def main():
         exit_stages=((1.5, 25.0), (3.0, 35.0), (4.5, 20.0)),
         trailing_start_t=1.5, trailing_bar_count=3, target_price_base="avg",
     )
-
     cfg_b = StrategyConfig(
         name="B(PR #11)",
         w_change=0.55, w_value=0.20, w_turnover=0.25, use_log_value=True, max_market_cap=3_000_000_000_000,
@@ -474,39 +523,26 @@ def main():
         trailing_start_t=2.0, trailing_bar_count=10, target_price_base="initial",
     )
 
-    print("\n>> [2/4] A vs B 전체 구간 비교")
-    for cfg in (cfg_a, cfg_b):
-        trades = simulate_strategy(cfg, bearish_map, bars_by_key, candidates_by_slot)
-        s = summarize_trades(trades)
-        print(f"[{cfg.name}] 라운드={s['rounds']}, 승률={s['win_rate']:.1f}%, 평균손익={s['avg_pnl']:+.2f}%, "
-              f"PF={s['pf']:.2f}, 총수익률={s['total_ret']:+.2f}%, MDD={s['mdd']:.2f}%, 평균보유={s['avg_hold']:.1f}분")
+    pre_a = select_leaders_for_config(cfg_a, candidates_by_slot)
+    pre_b = select_leaders_for_config(cfg_b, candidates_by_slot)
 
-        # 국면별
-        bear_t = [t for t in trades if t.is_bearish]
-        bull_t = [t for t in trades if not t.is_bearish]
-        sb = summarize_trades(bear_t)
-        su = summarize_trades(bull_t)
-        print(f"   - 하락장: 라운드={sb['rounds']}, 승률={sb['win_rate']:.1f}%, 평균={sb['avg_pnl']:+.2f}%, PF={sb['pf']:.2f}, 총수익={sb['total_ret']:+.2f}%")
-        print(f"   - 비하락장: 라운드={su['rounds']}, 승률={su['win_rate']:.1f}%, 평균={su['avg_pnl']:+.2f}%, PF={su['pf']:.2f}, 총수익={su['total_ret']:+.2f}%")
+    print("\n>> [4/5] 포트폴리오 기준 A vs B (시장국면 필터 OFF vs ON)")
+    for cfg, pre in ((cfg_a, pre_a), (cfg_b, pre_b)):
+        for r_on in (False, True):
+            tr = simulate_strategy(cfg, bearish_map, bars_by_key, candidates_by_slot, regime_filter=r_on, preselected=pre)
+            s = summarize_trades(tr)
+            label = "필터 ON " if r_on else "필터 OFF"
+            print(f"   [{cfg.name} | {label}] 라운드={s['rounds']}, 승률={s['win_rate']:.1f}%, 평균={s['avg_pnl']:+.2f}%, "
+                  f"PF={s['pf']:.2f}, 총수익={s['total_ret']:+.2f}%, MDD={s['mdd']:.2f}%, 보유={s['avg_hold']:.1f}분")
 
-        # 월별
-        by_month = defaultdict(list)
-        for t in trades:
-            by_month[t.date.strftime("%Y-%m")].append(t)
-        for m in sorted(by_month.keys()):
-            sm = summarize_trades(by_month[m])
-            print(f"   - {m}: 라운드={sm['rounds']}, 승률={sm['win_rate']:.1f}%, 평균={sm['avg_pnl']:+.2f}%, PF={sm['pf']:.2f}, 총수익={sm['total_ret']:+.2f}%")
-
-    # [3/4] Walk-forward 최적화 (학습: 2026-08-18 ~ 2026-10-15, 검증: 2026-10-16 ~ 2026-12-01)
-    print("\n>> [3/4] Walk-Forward 최적화 (학습: ~10/15, 검증: 10/16~)")
+    print("\n>> [5/5] B 팩터 Walk-Forward 최적화 (학습: ~10/15, 검증: 10/16~)")
     train_end = dt.date(2026, 10, 15)
     val_start = dt.date(2026, 10, 16)
-
     grid = []
-    for r_win in (6, 10, 15):
-        for max_rise in (7.0, 9.0, 12.0, None):
-            for pb_max in (20, 30, None):
-                for trail_t, trail_bars in ((1.5, 5), (2.0, 10), (2.5, 10)):
+    for r_win in (6, 10):
+        for max_rise in (9.0, 12.0, None):
+            for pb_max in (30, None):
+                for trail_t, trail_bars in ((1.5, 5), (2.0, 10)):
                     c = StrategyConfig(
                         name=f"rw{r_win}_mr{max_rise}_pb{pb_max}_tt{trail_t}_tb{trail_bars}",
                         w_change=0.55, w_value=0.20, w_turnover=0.25, use_log_value=True,
@@ -517,19 +553,17 @@ def main():
                         exit_stages=((1.5, 40.0), (3.0, 50.0)),
                         trailing_start_t=trail_t, trailing_bar_count=trail_bars, target_price_base="initial",
                     )
-                    tr_train = simulate_strategy(c, bearish_map, bars_by_key, candidates_by_slot, date_max=train_end)
-                    s_train = summarize_trades(tr_train)
-                    if s_train["rounds"] >= 15:
-                        grid.append((s_train["pf"], s_train["total_ret"], c, s_train))
+                    tr_tr = simulate_strategy(c, bearish_map, bars_by_key, candidates_by_slot, date_max=train_end, preselected=pre_b)
+                    s_tr = summarize_trades(tr_tr)
+                    if s_tr["rounds"] >= 20:
+                        grid.append((s_tr["pf"], s_tr["total_ret"], c, s_tr))
 
     grid.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    print(f"   - 학습 구간 유효 조합 수(라운드>=15): {len(grid)}개")
-    for rank, (_, _, c, s_tr) in enumerate(grid[:10], 1):
-        tr_val = simulate_strategy(c, bearish_map, bars_by_key, candidates_by_slot, date_min=val_start)
+    for rank, (_, _, c, s_tr) in enumerate(grid[:6], 1):
+        tr_val = simulate_strategy(c, bearish_map, bars_by_key, candidates_by_slot, date_min=val_start, preselected=pre_b)
         s_val = summarize_trades(tr_val)
-        print(f"   #{rank} {c.name}")
-        print(f"      학습: 라운드={s_tr['rounds']}, 승률={s_tr['win_rate']:.1f}%, PF={s_tr['pf']:.2f}, 총수익={s_tr['total_ret']:+.2f}%, MDD={s_tr['mdd']:.2f}%")
-        print(f"      검증: 라운드={s_val['rounds']}, 승률={s_val['win_rate']:.1f}%, PF={s_val['pf']:.2f}, 총수익={s_val['total_ret']:+.2f}%, MDD={s_val['mdd']:.2f}%")
+        print(f"   #{rank} {c.name} | 학습: {s_tr['rounds']}건 승률{s_tr['win_rate']:.1f}% PF={s_tr['pf']:.2f} {s_tr['total_ret']:+.2f}% "
+              f"| 검증: {s_val['rounds']}건 승률{s_val['win_rate']:.1f}% PF={s_val['pf']:.2f} {s_val['total_ret']:+.2f}% MDD={s_val['mdd']:.2f}%")
 
 
 if __name__ == "__main__":
