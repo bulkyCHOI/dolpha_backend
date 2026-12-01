@@ -2414,8 +2414,10 @@ class TradingEngine:
             # 부분체결 미달 시 재주문 시도
             # (잔량은 먼저 취소하고, 계좌 실보유 한도 안에서만 재주문한다)
             ordered_qty = holding_qty
+            retry_fills: list[dict] = []
             fill, remaining_after_retry = self._settle_sell_remainder(
-                config, entry, fill, ordered_qty, current_price, entry_type, reason
+                config, entry, fill, ordered_qty, current_price, entry_type, reason,
+                avg_price=avg_price, retry_fills=retry_fills,
             )
 
             fully_exited = (fill is not None
@@ -2424,16 +2426,16 @@ class TradingEngine:
 
             # 손익도 실체결 수량·평균가로 다시 계산한다 (추정 체결가로 남기지 않는다)
             if fill and fill["filled_qty"] > 0 and avg_price:
-                sold_qty = fill["filled_qty"]
-                sold_amount = fill["filled_amount"] or fill["avg_price"] * sold_qty
-                cost = avg_price * sold_qty
-                profit_loss = sold_amount - cost
-                profit_loss_pct = profit_loss / cost * 100.0 if cost > 0 else 0.0
-                entry.profit_loss = Decimal(str(profit_loss))
-                entry.profit_loss_percent = profit_loss_pct
-                entry.save(update_fields=["profit_loss", "profit_loss_percent"])
-                holding_qty = sold_qty
-                current_price = fill["avg_price"] or current_price
+                self._record_sell_entry_profit_loss(entry, fill, avg_price)
+
+            total_sold_qty, weighted_price, profit_loss, profit_loss_pct = (
+                self._aggregate_sell_execution(
+                    fill, retry_fills, avg_price, holding_qty, current_price,
+                    profit_loss, profit_loss_pct,
+                )
+            )
+            holding_qty = total_sold_qty
+            current_price = weighted_price
 
             if fully_exited:
                 # 매도 체결 후 보유 캐시 무효화 — _deactivate_config가 최신 계좌 잔고를 조회하도록 함
@@ -2473,7 +2475,10 @@ class TradingEngine:
                 else f"[{stock_name}] 매도 완료: {holding_qty}주 @ {current_price:,.0f}원"
             )
             # 매도 성공 알림
-            remain_qty = fill["remain_qty"] if fill else 0
+            remain_qty = (
+                0 if fully_exited
+                else (max(ordered_qty - total_sold_qty, 0) if retry_fills else (fill["remain_qty"] if fill else 0))
+            )
             telegram_notifier.notify_sell_async(
                 stock_name, stock_code, holding_qty, current_price, avg_price,
                 profit_loss, profit_loss_pct, reason, remain_qty, self.user, config, tz.now()
@@ -2613,8 +2618,10 @@ class TradingEngine:
 
             # 부분체결 미달 시 재주문 시도 (분할 매도도 동일)
             ordered_qty = sell_qty
+            retry_fills: list[dict] = []
             fill, remaining_after_retry = self._settle_sell_remainder(
-                config, entry, fill, ordered_qty, current_price, "EXIT_PARTIAL", reason
+                config, entry, fill, ordered_qty, current_price, "EXIT_PARTIAL", reason,
+                avg_price=avg_price, retry_fills=retry_fills,
             )
             # 잔량 재주문까지 모두 끝났다면 주문 수량 전체가 체결된 것이다
             fully_sold_qty = (
@@ -2622,16 +2629,14 @@ class TradingEngine:
                 else (fill["filled_qty"] if fill else sell_qty)
             )
             if fill and fill["filled_qty"] > 0 and avg_price:
-                sold_qty = fill["filled_qty"]
-                sold_amount = fill["filled_amount"] or fill["avg_price"] * sold_qty
-                cost = avg_price * sold_qty
-                profit_loss = sold_amount - cost
-                profit_loss_pct = profit_loss / cost * 100.0 if cost > 0 else 0.0
-                entry.profit_loss = Decimal(str(profit_loss))
-                entry.profit_loss_percent = profit_loss_pct
-                entry.save(update_fields=["profit_loss", "profit_loss_percent"])
-                sell_qty = sold_qty
-                current_price = fill["avg_price"] or current_price
+                self._record_sell_entry_profit_loss(entry, fill, avg_price)
+
+            sell_qty, current_price, profit_loss, profit_loss_pct = (
+                self._aggregate_sell_execution(
+                    fill, retry_fills, avg_price, sell_qty, current_price,
+                    profit_loss, profit_loss_pct,
+                )
+            )
 
             print(
                 f"[{stock_name}] 분할 매도 완료: {sell_qty}주({sell_pct:.0f}%) @ {current_price:,.0f}원"
@@ -3174,6 +3179,57 @@ class TradingEngine:
             order_log(f"[계좌조회실패] {config.stock_name}({config.stock_code}): {e}")
             return None
 
+    @staticmethod
+    def _record_sell_entry_profit_loss(
+        entry: TradeEntry,
+        fill: dict,
+        avg_price: float,
+    ) -> None:
+        """매도 TradeEntry의 profit_loss/profit_loss_percent를 실체결 기준으로 기록한다."""
+        sold_qty = fill["filled_qty"]
+        if sold_qty <= 0 or not avg_price:
+            return
+        sold_amount = fill["filled_amount"] or fill["avg_price"] * sold_qty
+        cost = avg_price * sold_qty
+        pl = sold_amount - cost
+        pl_pct = pl / cost * 100.0 if cost > 0 else 0.0
+        entry.profit_loss = Decimal(str(pl))
+        entry.profit_loss_percent = pl_pct
+        entry.save(update_fields=["profit_loss", "profit_loss_percent"])
+
+    @staticmethod
+    def _aggregate_sell_execution(
+        first_fill: dict | None,
+        retry_fills: list[dict],
+        avg_price: float,
+        default_qty: int,
+        default_price: float,
+        default_pl: float | None,
+        default_pl_pct: float | None,
+    ) -> tuple[int, float, float | None, float | None]:
+        """첫 주문 + 재주문 체결분을 합산해 총 수량, 가중평균 매도가, 총 손익·수익률을 반환한다."""
+        fills = []
+        if first_fill and first_fill["filled_qty"] > 0:
+            fills.append(first_fill)
+        fills.extend(f for f in retry_fills if f and f["filled_qty"] > 0)
+        if not fills:
+            return default_qty, default_price, default_pl, default_pl_pct
+
+        total_qty = sum(f["filled_qty"] for f in fills)
+        total_amount = sum(
+            (f["filled_amount"] or (f["avg_price"] or default_price) * f["filled_qty"])
+            for f in fills
+        )
+        weighted_price = total_amount / total_qty if total_qty > 0 else default_price
+        if avg_price and total_qty > 0:
+            cost = avg_price * total_qty
+            total_pl = total_amount - cost
+            total_pl_pct = total_pl / cost * 100.0 if cost > 0 else 0.0
+        else:
+            total_pl = default_pl
+            total_pl_pct = default_pl_pct
+        return total_qty, weighted_price, total_pl, total_pl_pct
+
     def _settle_sell_remainder(
         self,
         config: TradingConfig,
@@ -3183,6 +3239,8 @@ class TradingEngine:
         current_price: float,
         entry_type: str,
         reason: str,
+        avg_price: float = 0.0,
+        retry_fills: list[dict] | None = None,
     ) -> tuple[dict | None, bool]:
         """매도 부분체결 잔량을 취소한 뒤, 계좌 실보유 한도 안에서만 재주문한다.
 
@@ -3199,7 +3257,10 @@ class TradingEngine:
         remaining = order_qty - fill["filled_qty"]
         if remaining <= 0:
             return fill, False
-        return fill, self._retry_sell_order(config, remaining, current_price, entry_type, reason)
+        return fill, self._retry_sell_order(
+            config, remaining, current_price, entry_type, reason,
+            avg_price=avg_price, retry_fills=retry_fills,
+        )
 
     def _resolve_holding_info(self, config: TradingConfig, account_info: dict) -> dict:
         """계좌 잔고와 이 전략의 장부를 대조해 '이 전략 몫'의 보유 정보를 만듭니다.
@@ -3310,6 +3371,8 @@ class TradingEngine:
         current_price: float,
         entry_type: str,
         reason: str,
+        avg_price: float = 0.0,
+        retry_fills: list[dict] | None = None,
     ) -> bool:
         """원주문 잔량을 '취소한 뒤' 남은 수량을 재주문합니다.
 
@@ -3405,7 +3468,16 @@ class TradingEngine:
             if fill["remain_qty"] > 0:
                 fill, resolved = self._cancel_remainder(config, retry_entry, fill, qty)
                 if not resolved:
+                    effective_avg = avg_price or self.get_average_price(config)
+                    self._record_sell_entry_profit_loss(retry_entry, fill, effective_avg)
+                    if retry_fills is not None:
+                        retry_fills.append(fill)
                     return give_up(f"재주문 {order_no} 잔량 취소 실패 — 추가 주문 보류")
+
+            effective_avg = avg_price or self.get_average_price(config)
+            self._record_sell_entry_profit_loss(retry_entry, fill, effective_avg)
+            if retry_fills is not None:
+                retry_fills.append(fill)
 
             current_remaining -= fill["filled_qty"]
             if current_remaining <= 0:
