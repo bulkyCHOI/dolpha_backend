@@ -75,14 +75,22 @@ class LedgerReconcileTests(SimpleTestCase):
     def test_load_account_snapshots_alerts_on_egw00215(
         self, mock_active_accts, _mock_cred, _mock_bal, _mock_stocks, mock_alert
     ):
-        from dolpha.trading_engine import TradingEngine
+        from dolpha.trading_engine import TradingEngine, _SNAPSHOT_ALERT_COUNTS
 
+        _SNAPSHOT_ALERT_COUNTS.clear()
         engine = TradingEngine.__new__(TradingEngine)
         engine.user = MagicMock()
         mock_active_accts.return_value = [SimpleNamespace(name="가상계좌1")]
 
-        balances, holdings = engine._load_account_snapshots()
+        # 1~2회 연속 실패 시에는 알림을 보내지 않음
+        for _ in range(2):
+            balances, holdings = engine._load_account_snapshots()
+            self.assertIn("acct_1", balances)
+            self.assertEqual(holdings, {})
+        mock_alert.assert_not_called()
 
+        # 3회 연속 실패 시 1회 알림 발송
+        balances, holdings = engine._load_account_snapshots()
         self.assertIn("acct_1", balances)
         self.assertEqual(holdings, {})
         mock_alert.assert_called_once()

@@ -27,6 +27,8 @@ import time
 import json
 import requests
 
+from django.conf import settings
+
 from .auth import GetHeaders, ensure_kis_network_allowed, resolve_credential
 
 
@@ -41,6 +43,30 @@ _last_call_ts: dict[str, float] = {}
 
 def _is_virtual(account=None) -> bool:
     return resolve_credential(account).is_virtual
+
+
+def _check_order_safety(cred, side: str) -> bool:
+    """
+    주문 실행 전 최우선 안전장치(킬스위치·실계좌 확인 플래그)를 검사합니다.
+    차단 시 LAST_ORDER_ERROR[side]에 사유를 기록하고 False를 반환합니다.
+    """
+    if side == "buy" and getattr(settings, "TRADING_KILL_SWITCH", False):
+        err = "전역 킬스위치(TRADING_KILL_SWITCH) 활성화로 매수 주문이 차단되었습니다."
+        print(f"[KIS] {err}")
+        LAST_ORDER_ERROR[side] = err
+        return False
+
+    if (
+        not cred.is_virtual
+        and not getattr(cred, "real_order_confirmed", False)
+        and not getattr(settings, "ALLOW_REAL_ORDERS", False)
+    ):
+        err = "실계좌 주문 확인 플래그(real_order_confirmed/ALLOW_REAL_ORDERS)가 없어 주문이 차단되었습니다."
+        print(f"[KIS] {err}")
+        LAST_ORDER_ERROR[side] = err
+        return False
+
+    return True
 
 
 def _bucket_key_for(cred) -> str:
@@ -450,6 +476,8 @@ def MakeBuyMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
         실패: None
     """
     cred = resolve_credential(account)
+    if not _check_order_safety(cred, "buy"):
+        return None
     _sleep(cred)
 
     tr_id = "VTTC0012U" if cred.is_virtual else "TTTC0012U"
@@ -500,6 +528,8 @@ def MakeSellMarketOrder(stock_code: str, qty: int, account=None) -> dict | None:
         실패: None
     """
     cred = resolve_credential(account)
+    if not _check_order_safety(cred, "sell"):
+        return None
     _sleep(cred)
 
     tr_id = "VTTC0011U" if cred.is_virtual else "TTTC0011U"
@@ -551,6 +581,8 @@ def MakeBuyMarketOrderUS(stock_code: str, qty: int, exchange: str = "NASD", acco
         실패: None
     """
     cred = resolve_credential(account)
+    if not _check_order_safety(cred, "buy"):
+        return None
     _sleep(cred)
 
     tr_id = "VTTT1002U" if cred.is_virtual else "TTTT1002U"
@@ -606,6 +638,8 @@ def CancelOrder(order_no: str, org_no: str = "", account=None) -> bool:
         True 는 '취소 접수'이며, 최종 상태는 GetOrderFill 로 다시 확인해야 한다.
     """
     cred = resolve_credential(account)
+    if not _check_order_safety(cred, "cancel"):
+        return False
     _sleep(cred)
 
     tr_id = "VTTC0013U" if cred.is_virtual else "TTTC0013U"
