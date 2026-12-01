@@ -15,11 +15,13 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import time
 
 from .config import (
     LEADER_MAX_CHANGE_RATE_PCT,
+    LEADER_MAX_MARKET_CAP,
     LEADER_MIN_CHANGE_RATE_PCT,
     LEADER_MIN_CHANGE_RATE_THEME_RATIO,
     LEADER_MIN_MARKET_CAP,
@@ -27,6 +29,7 @@ from .config import (
     LEADER_STORE_COUNT,
     LEADER_WEIGHT_CHANGE_RATE,
     LEADER_WEIGHT_TRADING_VALUE,
+    LEADER_WEIGHT_TURNOVER,
     get_leader_min_trading_value,
 )
 from .toss_client import ThemeStock
@@ -48,6 +51,8 @@ def select_leaders(
     slot: time | None = None,
     min_trading_value: int | None = None,
     theme_fluctuation: float | None = None,
+    min_change_rate: float = LEADER_MIN_CHANGE_RATE_PCT,
+    max_market_cap: int = LEADER_MAX_MARKET_CAP,
 ) -> list[LeaderCandidate]:
     """테마 구성 종목 중 주도주 상위 N개를 점수순으로 반환한다.
 
@@ -57,6 +62,9 @@ def select_leaders(
         listed_codes:      국내 상장 종목코드 집합. 주어지면 여기 없는 코드를 제외한다.
         slot:              현재 슬롯 시각 (동적 최소 거래대금 산출용)
         min_trading_value: 최소 거래대금(원). None 이면 slot 기준 동적 값 적용
+        theme_fluctuation: 테마 등락률(%)
+        min_change_rate:   최소 상승률(%)
+        max_market_cap:    초대형주 배제 시가총액 상한(원)
 
     Returns:
         점수 내림차순 LeaderCandidate 리스트 (rank_in_theme 은 1부터).
@@ -74,21 +82,44 @@ def select_leaders(
             listed_codes,
             min_trading_value=effective_min_trading_value,
             theme_fluctuation=theme_fluctuation,
+            min_change_rate=min_change_rate,
         )
     ]
     if not eligible:
         return []
 
-    value_scores = _min_max_normalize([float(s.trading_value) for s in eligible])
-    change_scores = _min_max_normalize([s.change_rate for s in eligible])
+    if max_market_cap > 0:
+        non_mega = [
+            s for s in eligible
+            if 0 < s.market_cap <= max_market_cap or s.market_cap <= 0
+        ]
+        if non_mega:
+            eligible = non_mega
+
+    value_scores = _min_max_normalize(
+        [math.log1p(max(0, s.trading_value)) for s in eligible]
+    )
+    turnover_scores = _min_max_normalize(
+        [(s.trading_value / s.market_cap) if s.market_cap > 0 else 0.0 for s in eligible]
+    )
+    rate_scores = _min_max_normalize([s.change_rate for s in eligible])
 
     scored = [
         (
             stock,
-            LEADER_WEIGHT_TRADING_VALUE * value_score
-            + LEADER_WEIGHT_CHANGE_RATE * change_score,
+            round(
+                (
+                    LEADER_WEIGHT_CHANGE_RATE * rate_score
+                    + LEADER_WEIGHT_TURNOVER * turnover_score
+                    + LEADER_WEIGHT_TRADING_VALUE * value_score
+                )
+                * 100,
+                2,
+            ),
         )
-        for stock, value_score, change_score in zip(eligible, value_scores, change_scores)
+        for stock, value_score, turnover_score, rate_score in zip(
+            eligible, value_scores, turnover_scores, rate_scores
+        )
     ]
     # 동점 시 거래대금이 큰 쪽을 우선 (실체 있는 수급 우선)
     scored.sort(key=lambda pair: (pair[1], pair[0].trading_value), reverse=True)
@@ -104,11 +135,12 @@ def _is_eligible(
     listed_codes: set[str] | None,
     min_trading_value: int = LEADER_MIN_TRADING_VALUE,
     theme_fluctuation: float | None = None,
+    min_change_rate: float = LEADER_MIN_CHANGE_RATE_PCT,
 ) -> bool:
     """후보 자격 필터."""
     if listed_codes is not None and stock.code not in listed_codes:
         return False
-    if stock.change_rate < LEADER_MIN_CHANGE_RATE_PCT:
+    if stock.change_rate < min_change_rate:
         return False
     # 테마는 크게 올랐는데 개별 종목만 미미하게 오른 후행주는 주도주에서 제외
     if (
@@ -121,7 +153,7 @@ def _is_eligible(
         return False
     if stock.trading_value < min_trading_value:
         return False
-    if stock.market_cap < LEADER_MIN_MARKET_CAP:
+    if 0 < stock.market_cap < LEADER_MIN_MARKET_CAP:
         return False
     return stock.price > 0
 

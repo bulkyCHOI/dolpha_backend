@@ -83,10 +83,10 @@ class PartialFillReconciliationTest(TestCase):
         self._enter()
         mock_balance.return_value = {"RemainMoney": 10_000_000}
         mock_make_buy.return_value = {"OrderNum": "123", "OrderNum2": "12345678", "OrderTime": "093000"}
-        mock_get_fill.side_effect = [
-            self._fill("12345678", 100, 70, 30),                  # 체결 확인
-            self._fill("12345678", 100, 70, 0, cancelled=True),   # 취소 후 최종
-        ]
+        mock_get_fill.side_effect = (
+            [self._fill("12345678", 100, 70, 30)] * self.engine.FILL_CONFIRM_RETRIES
+            + [self._fill("12345678", 100, 70, 0, cancelled=True)]
+        )
         mock_cancel.return_value = True
 
         result = self.engine.execute_buy_order(self.config, amount=5_000_000, current_price=50000)
@@ -106,6 +106,37 @@ class PartialFillReconciliationTest(TestCase):
     @patch("dolpha.kis.trade.GetOrderFill")
     @patch("dolpha.kis.trade.MakeBuyMarketOrder")
     @patch("dolpha.kis.trade.GetBalance")
+    def test_confirm_fill_waits_for_full_fill_across_multiple_ticks(
+        self, mock_balance, mock_make_buy, mock_get_fill, mock_cancel
+    ):
+        """첫 틱 3/505주 부분체결 → 두 번째 틱 505/505주 전량 체결 시 잔량 취소 없이 505주 전량 체결 완료"""
+        self._enter()
+        mock_balance.return_value = {"RemainMoney": 20_000_000}
+        mock_make_buy.return_value = {"OrderNum": "123", "OrderNum2": "12345678", "OrderTime": "093000"}
+        mock_get_fill.side_effect = [
+            self._fill("12345678", 505, 3, 502, price=20000),
+            self._fill("12345678", 505, 505, 0, price=20000),
+        ]
+
+        result = self.engine.execute_buy_order(self.config, amount=10_100_000, current_price=20000)
+
+        self.assertTrue(result)
+        mock_cancel.assert_not_called()
+        entry = TradeEntry.objects.get(trading_config=self.config, trade_type="BUY")
+        self.assertEqual(entry.filled_quantity, 505)
+        self.assertEqual(entry.order_quantity, 505)
+        self.assertEqual(entry.status, "FILLED")
+        self.assertEqual(self.engine._config_net_position(self.config).qty, 505)
+
+    # 대소문자 호환 별칭
+    test_confirm_fill_waits_for_full_fill_Across_multiple_ticks = (
+        test_confirm_fill_waits_for_full_fill_across_multiple_ticks
+    )
+
+    @patch("dolpha.kis.trade.CancelOrder")
+    @patch("dolpha.kis.trade.GetOrderFill")
+    @patch("dolpha.kis.trade.MakeBuyMarketOrder")
+    @patch("dolpha.kis.trade.GetBalance")
     def test_buy_late_fill_during_cancel_is_recorded(
         self, mock_balance, mock_make_buy, mock_get_fill, mock_cancel
     ):
@@ -113,10 +144,10 @@ class PartialFillReconciliationTest(TestCase):
         self._enter()
         mock_balance.return_value = {"RemainMoney": 10_000_000}
         mock_make_buy.return_value = {"OrderNum": "123", "OrderNum2": "12345678", "OrderTime": "093000"}
-        mock_get_fill.side_effect = [
-            self._fill("12345678", 100, 70, 30),
-            self._fill("12345678", 100, 90, 0, cancelled=True),
-        ]
+        mock_get_fill.side_effect = (
+            [self._fill("12345678", 100, 70, 30)] * self.engine.FILL_CONFIRM_RETRIES
+            + [self._fill("12345678", 100, 90, 0, cancelled=True)]
+        )
         mock_cancel.return_value = True
 
         self.assertTrue(self.engine.execute_buy_order(self.config, 5_000_000, 50000))
@@ -187,10 +218,10 @@ class PartialFillReconciliationTest(TestCase):
         ]
         mock_cancel.return_value = True
         mock_get_fill.side_effect = self._sell_fill_side_effect({
-            "S1": [
-                self._fill("S1", 118, 43, 75),                    # 체결 확인
-                self._fill("S1", 118, 43, 0, cancelled=True),     # 취소 후
-            ],
+            "S1": (
+                [self._fill("S1", 118, 43, 75)] * self.engine.FILL_CONFIRM_RETRIES
+                + [self._fill("S1", 118, 43, 0, cancelled=True)]
+            ),
             "S2": [self._fill("S2", 75, 75, 0)],
         })
         # 재주문 직전 계좌 75주, 최종 비활성화 시점 0주
@@ -796,3 +827,165 @@ class PaperAccountSellLoopFixTest(TestCase):
         self.assertEqual(len(diffs), 1)
         self.config.refresh_from_db()
         self.assertFalse(self.config.is_active)
+class ThemeSurgeExitPyramidingAndPriorityTest(TestCase):
+    """피라미딩 후 1차 진입가(initial_entry_price) 기준 분할익절·트레일링 및 1차 익절 우선 보장 테스트."""
+
+    def setUp(self):
+        from datetime import time as time_cls
+        from dolpha.theme_surge.exit_rules import ExitSettings
+
+        self.user = User.objects.create_user(username="theme_exit_user", password="pw")
+        self.engine = TradingEngine(self.user)
+        self.settings = ExitSettings(
+            use_own_exit=True,
+            max_loss_pct=1.0,
+            max_position_pct=20.0,
+            stages=((1.0, 50.0), (2.0, 50.0)),
+            use_trailing=True,
+            trailing_start_t=1.0,
+            trailing_bar_unit="1m",
+            trailing_bar_count=3,
+            force_exit_enabled=True,
+            force_exit_time=time_cls(15, 20),
+            overnight_enabled=False,
+            overnight_conditions=("foreign", "institution", "program", "shinhan_top5"),
+            overnight_min_count=2,
+            overnight_max_days=3,
+        )
+
+    def test_position_state_uses_initial_entry_price_for_staged_profit_and_trailing(self):
+        """피라미딩으로 avg_price가 올라가도 initial_entry_price 기준으로 분할익절·트레일링이 동작한다."""
+        from dolpha.theme_surge.exit_rules import (
+            PositionState,
+            check_staged_profit,
+            evaluate_exit,
+            is_trailing_triggered,
+        )
+
+        # 1차 진입 10,000원, 2차 피라미딩 후 평단 10,300원, 1T = 500원
+        pos = PositionState(
+            avg_price=10300.0,
+            initial_entry_price=10000.0,
+            current_price=10500.0,  # 1차 진입가 기준 +1.0T 도달 (평단 기준이면 10,800원이 필요해 미도달)
+            stop_price=9500.0,
+            t_value=500.0,
+            peak_price=10500.0,
+            completed_exit_stages=0,
+        )
+        self.assertEqual(pos.base_entry_price, 10000.0)
+
+        staged = check_staged_profit(pos, self.settings)
+        self.assertIsNotNone(staged)
+        self.assertTrue(staged.should_exit)
+        self.assertEqual(staged.stage, 1)
+        self.assertEqual(staged.sell_pct, 50.0)
+        self.assertIn("10,500", staged.reason)
+        self.assertIn("기준가 10,000", staged.reason)
+
+        # 트레일링 활성화 역시 initial_entry_price(10,000) + 1.0T(500) = 10,500원에서 발동
+        self.assertTrue(
+            is_trailing_triggered(
+                self.settings,
+                avg_price=10300.0,
+                t_value=500.0,
+                peak_price=10500.0,
+                initial_entry_price=10000.0,
+            )
+        )
+
+        # 1차 익절 완료 후 트레일링 라인(10,400원) 이탈 시 잔량 전량 트레일링 스탑
+        pos_after_stage1 = PositionState(
+            avg_price=10300.0,
+            initial_entry_price=10000.0,
+            current_price=10350.0,
+            stop_price=9500.0,
+            t_value=500.0,
+            peak_price=10550.0,  # initial_entry_price 기준 1.0T(10,500) 초과 (avg_price 기준이면 10,800 미달)
+            completed_stages=[1],
+            completed_exit_stages=1,
+            trailing_started=False,
+            trailing_line=10400.0,
+        )
+        decision = evaluate_exit(
+            self.settings,
+            position=pos_after_stage1,
+            now=datetime(2026, 10, 19, 10, 30),
+        )
+        self.assertTrue(decision.should_exit)
+        self.assertEqual(decision.sell_pct, 100.0)
+        self.assertIsNone(decision.stage)
+        self.assertIn("트레일링스탑", decision.reason)
+
+    def test_evaluate_exit_prioritizes_first_staged_profit_before_trailing_stop(self):
+        """1차 익절 미완료 상태에서 1차 목표가 도달과 트레일링 조건이 동시에 걸리면 1차 분할익절을 우선 반환한다."""
+        from dolpha.theme_surge.exit_rules import evaluate_exit
+
+        decision = evaluate_exit(
+            self.settings,
+            avg_price=10300.0,
+            initial_entry_price=10000.0,
+            current_price=10500.0,
+            stop_price=9500.0,
+            t_value=500.0,
+            peak_price=10600.0,
+            completed_stages=[],
+            trailing_started=True,
+            trailing_line=10500.0,  # 트레일링 라인에도 동시에 걸린 상태
+            now=datetime(2026, 10, 19, 10, 30),
+        )
+        self.assertTrue(decision.should_exit)
+        self.assertEqual(decision.stage, 1)
+        self.assertEqual(decision.sell_pct, 50.0)
+        self.assertIn("1차 익절", decision.reason)
+
+    def test_engine_passes_initial_entry_price_from_first_buy_entry(self):
+        """TradingEngine._evaluate_theme_exit가 1차 매수 체결가를 initial_entry_price로 전달하는지 검증."""
+        from dataclasses import replace
+        from myweb.models import TradingDefaults
+
+        TradingDefaults.objects.create(user=self.user)
+        intraday_settings = replace(self.settings, force_exit_enabled=False)
+
+        config = TradingConfig.objects.create(
+            user=self.user,
+            stock_code="005930",
+            stock_name="삼성전자",
+            strategy_type="theme_surge",
+            trading_mode="manual",
+            theme_pullback_low=9500.0,
+            theme_t_value=500.0,
+            trailing_stop_peak_price=10500.0,
+            is_active=True,
+        )
+        # 1차 매수 @10,000원, 2차 피라미딩 @10,400원 → 평단 10,200원
+        t0 = tz.now() - tz.timedelta(minutes=5)
+        t1 = tz.now() - tz.timedelta(minutes=2)
+        TradeEntry.objects.create(
+            user=self.user, trading_config=config, stock_code="005930", stock_name="삼성전자",
+            trade_type="BUY", entry_type="INITIAL", order_no="B1",
+            order_quantity=10, filled_quantity=10, filled_price=Decimal("10000"),
+            filled_amount=Decimal("100000"), status="FILLED", ordered_at=t0, filled_at=t0,
+        )
+        TradeEntry.objects.create(
+            user=self.user, trading_config=config, stock_code="005930", stock_name="삼성전자",
+            trade_type="BUY", entry_type="PYRAMIDING", order_no="B2",
+            order_quantity=10, filled_quantity=10, filled_price=Decimal("10400"),
+            filled_amount=Decimal("104000"), status="FILLED", ordered_at=t1, filled_at=t1,
+        )
+
+        with (
+            patch.object(self.engine, "_theme_exit_settings", return_value=intraday_settings),
+            patch("dolpha.theme_surge.exit_rules.fetch_bars", return_value=[]),
+        ):
+            # 현재가 10,500원 = 1차 진입가(10,000) + 1.0T(500)
+            should_full_exit, _, _ = self.engine.check_theme_surge_exit(
+                config, current_price=10500.0, holding_info={"qty": 20, "avg_price": 10200.0}
+            )
+            stage, sell_pct, reason = self.engine.check_staged_exit(config, current_price=10500.0)
+
+        self.assertFalse(should_full_exit)
+        self.assertEqual(stage, 1)
+        self.assertEqual(sell_pct, 50.0)
+        self.assertIn("10,500", reason)
+        self.assertIn("기준가 10,000", reason)
+
