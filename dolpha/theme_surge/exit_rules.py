@@ -77,31 +77,6 @@ class ExitDecision:
     stage: int | None = None
 
 
-@dataclass
-class PositionState:
-    """급등테마주 포지션의 현재 상태 스냅샷."""
-
-    avg_price: float
-    current_price: float = 0.0
-    stop_price: float | None = None
-    t_value: float | None = None
-    peak_price: float | None = None
-    completed_stages: list[int] | None = None
-    completed_exit_stages: int = 0
-    trailing_started: bool = False
-    trailing_line: float | None = None
-    days_held: int = 1
-    overnight_hold: bool = False
-    stop_label: str = "눌림저점"
-    initial_entry_price: float = 0.0
-
-    @property
-    def base_entry_price(self) -> float:
-        """분할 익절 및 트레일링 스탑 기준가 (1차 진입가 우선, 미지정 시 평단가)."""
-        return self.initial_entry_price if self.initial_entry_price > 0 else self.avg_price
-
-
-
 # ──────────────────────────────────────────────────────────────
 # 설정 읽기
 # ──────────────────────────────────────────────────────────────
@@ -122,8 +97,7 @@ def normalize_stages(raw: object) -> tuple[tuple[float, float], ...]:
             continue
         try:
             t_mult = float(item.get("t"))
-            raw_pct = item.get("sell_pct") if item.get("sell_pct") is not None else item.get("ratio_pct")
-            sell_pct = float(raw_pct)
+            sell_pct = float(item.get("sell_pct"))
         except (TypeError, ValueError):
             continue
         if t_mult <= 0 or not (0 < sell_pct <= 100):
@@ -283,29 +257,25 @@ def next_stage(
     avg_price: float,
     t_value: float,
     current_price: float,
-    initial_entry_price: float = 0.0,
 ) -> tuple[int, float, float] | None:
     """도달했지만 아직 실행하지 않은 분할 익절 차수 중 가장 높은 차수를 찾는다.
 
     급등 구간에서 1분 사이에 2차·3차를 한꺼번에 통과할 수 있으므로,
     가장 높은 도달 차수를 골라 그 아래 차수는 함께 완료 처리한다.
-    피라미딩(추가 매수)으로 avg_price 가 올라가더라도 분할 익절 목표가는
-    1차 진입가(initial_entry_price)를 기준점으로 고정한다.
 
     Returns:
         (최고 도달 차수, 누적 청산 비율%, 최고 차수 목표가). 도달한 차수가 없으면 None.
         건너뛴 하위 차수의 청산 비율도 합산해 반환하므로, 호출부는 이 하나의
         매도로 (하위 차수 포함) 도달분을 한 번에 처리하면 된다.
     """
-    base_price = initial_entry_price if initial_entry_price > 0 else avg_price
-    if not settings.stages or t_value <= 0 or base_price <= 0:
+    if not settings.stages or t_value <= 0 or avg_price <= 0:
         return None
 
     top_index: int | None = None
     top_target = 0.0
     cumulative_pct = 0.0
     for index, (t_mult, sell_pct) in enumerate(settings.stages, start=1):
-        target = base_price + t_value * t_mult
+        target = avg_price + t_value * t_mult
         if current_price >= target and index not in completed_stages:
             top_index = index
             top_target = target
@@ -314,44 +284,6 @@ def next_stage(
     if top_index is None:
         return None
     return top_index, cumulative_pct, top_target
-
-
-def check_staged_profit(
-    position: PositionState,
-    settings: ExitSettings,
-    current_price: float | None = None,
-) -> ExitDecision | None:
-    """PositionState 의 1차 진입가(base_entry_price) 기준으로 분할 익절 시그널을 판정한다."""
-    price = current_price if current_price is not None else position.current_price
-    base_price = position.base_entry_price
-    t_value = position.t_value or 0.0
-    if t_value <= 0 or base_price <= 0 or price <= 0:
-        return None
-
-    if position.completed_stages is not None:
-        completed = list(position.completed_stages)
-    else:
-        completed = list(range(1, position.completed_exit_stages + 1))
-
-    stage = next_stage(
-        settings,
-        completed,
-        position.avg_price,
-        t_value,
-        price,
-        initial_entry_price=base_price,
-    )
-    if stage is None:
-        return None
-
-    index, sell_pct, target = stage
-    t_mult = settings.stages[index - 1][0]
-    return ExitDecision(
-        True,
-        sell_pct,
-        f"{index}차 익절({t_mult:g}T={target:,.0f} 도달, 기준가 {base_price:,.0f}, {sell_pct:g}%)",
-        stage=index,
-    )
 
 
 def trailing_stop_line(
@@ -377,20 +309,18 @@ def trailing_stop_line(
 def evaluate_exit(
     settings: ExitSettings,
     *,
-    avg_price: float = 0.0,
-    current_price: float = 0.0,
-    stop_price: float | None = None,
-    t_value: float | None = None,
-    peak_price: float | None = None,
-    completed_stages: list[int] | None = None,
-    trailing_started: bool = False,
-    trailing_line: float | None = None,
-    now: datetime | None = None,
+    avg_price: float,
+    current_price: float,
+    stop_price: float | None,
+    t_value: float | None,
+    peak_price: float | None,
+    completed_stages: list[int],
+    trailing_started: bool,
+    trailing_line: float | None,
+    now: datetime,
     days_held: int = 1,
     overnight_hold: bool = False,
     stop_label: str = "눌림저점",
-    initial_entry_price: float = 0.0,
-    position: PositionState | None = None,
 ) -> ExitDecision:
     """급등테마주 포지션의 청산 여부를 판정한다.
 
@@ -398,58 +328,16 @@ def evaluate_exit(
       1. 보유기간 만료 (오버나이트 사용 시, days_held >= overnight_max_days) → 전량
       2. 당일 강제 청산 시각 도달 (오버나이트 이월 조건 미충족 시)          → 전량
       3. 손절 (눌림 저점 이탈)                                             → 전량
-      4. 분할 익절 (nT 도달, 1차 진입가 기준점 고정)                        → 차수별 비율
-      5. 트레일링 스탑 (nT 초과 후 추적, 1차 진입가 기준점 고정)             → 잔량 전량
+      4. 트레일링 스탑 (nT 초과 후 추적)                                   → 잔량 전량
+      5. 분할 익절 (nT 도달)                                               → 차수별 비율
 
     Args:
         days_held:      첫 매수 체결일부터 오늘까지의 보유 거래일 수 (당일 진입 = 1)
         overnight_hold: 강제청산 시각에 수급 조건이 충족돼 익일 이월로 판정됐는가
         stop_label:     손절 사유에 표시할 손절가 이름 (이월 포지션의 본전 손절 등)
     """
-    if position is not None:
-        avg_price = avg_price or position.avg_price
-        current_price = current_price or position.current_price
-        stop_price = stop_price if stop_price is not None else position.stop_price
-        t_value = t_value if t_value is not None else position.t_value
-        peak_price = peak_price if peak_price is not None else position.peak_price
-        if completed_stages is None:
-            if position.completed_stages is not None:
-                completed_stages = list(position.completed_stages)
-            else:
-                completed_stages = list(range(1, position.completed_exit_stages + 1))
-        trailing_started = trailing_started or position.trailing_started
-        trailing_line = trailing_line if trailing_line is not None else position.trailing_line
-        if days_held == 1 and position.days_held != 1:
-            days_held = position.days_held
-        overnight_hold = overnight_hold or position.overnight_hold
-        if stop_label == "눌림저점" and position.stop_label != "눌림저점":
-            stop_label = position.stop_label
-        initial_entry_price = initial_entry_price or position.initial_entry_price
-    else:
-        completed_stages = list(completed_stages) if completed_stages is not None else []
-
-    position = PositionState(
-        avg_price=avg_price,
-        current_price=current_price,
-        stop_price=stop_price,
-        t_value=t_value,
-        peak_price=peak_price,
-        completed_stages=completed_stages,
-        completed_exit_stages=len(completed_stages),
-        trailing_started=trailing_started,
-        trailing_line=trailing_line,
-        days_held=days_held,
-        overnight_hold=overnight_hold,
-        stop_label=stop_label,
-        initial_entry_price=initial_entry_price,
-    )
-
-    base_price = position.base_entry_price
     if avg_price <= 0 or current_price <= 0:
         return ExitDecision(False)
-
-    if now is None:
-        now = datetime.now()
 
     # 1·2. 강제 청산 시각 처리 — 오버나이트 갭 리스크 차단.
     if settings.force_exit_enabled and now.time() >= settings.force_exit_time:
@@ -466,10 +354,10 @@ def evaluate_exit(
             in_profit = (
                 t_value
                 and t_value > 0
-                and current_price >= base_price + t_value * FORCE_EXIT_PROFIT_GRACE_T
+                and current_price >= avg_price + t_value * FORCE_EXIT_PROFIT_GRACE_T
             )
             grace_deadline = (
-                datetime.combine(now.date(), settings.force_exit_time, tzinfo=now.tzinfo)
+                datetime.combine(now.date(), settings.force_exit_time)
                 + timedelta(minutes=FORCE_EXIT_PROFIT_GRACE_MIN)
             )
             if not (in_profit and now < grace_deadline):
@@ -482,17 +370,11 @@ def evaluate_exit(
         loss_pct = (current_price - avg_price) / avg_price * 100.0
         return ExitDecision(True, 100.0, f"손절({stop_label} {stop_price:,.0f} 이탈, {loss_pct:+.2f}%)")
 
-    # 3. 분할 익절 — nT 도달 (트레일링 스탑보다 먼저 평가하여 최소 1차 수익 확정 보장)
-    if t_value and t_value > 0:
-        staged_decision = check_staged_profit(position, settings, current_price)
-        if staged_decision is not None:
-            return staged_decision
-
-    # 4. 트레일링 스탑 — nT 초과 후부터 직전 N봉 최저점 추적
+    # 3. 트레일링 스탑 — nT 초과 후부터 직전 N봉 최저점 추적
     if settings.use_trailing and t_value and t_value > 0:
-        trailing_activation_price = base_price + settings.trailing_start_t * t_value
+        trigger_price = avg_price + t_value * settings.trailing_start_t
         activated = trailing_started or (
-            peak_price is not None and peak_price >= trailing_activation_price
+            peak_price is not None and peak_price >= trigger_price
         )
         if activated and trailing_line and current_price <= trailing_line:
             unit_label = TRAILING_BAR_UNIT_MINUTES[settings.trailing_bar_unit][1]
@@ -503,6 +385,19 @@ def evaluate_exit(
                 f"{trailing_line:,.0f} 이탈)",
             )
 
+    # 4. 분할 익절 — nT 도달
+    if t_value and t_value > 0:
+        stage = next_stage(settings, completed_stages, avg_price, t_value, current_price)
+        if stage is not None:
+            index, sell_pct, target = stage
+            t_mult = settings.stages[index - 1][0]
+            return ExitDecision(
+                True,
+                sell_pct,
+                f"{index}차 익절({t_mult:g}T={target:,.0f} 도달, {sell_pct:g}%)",
+                stage=index,
+            )
+
     return ExitDecision(False)
 
 
@@ -511,15 +406,13 @@ def is_trailing_triggered(
     avg_price: float,
     t_value: float | None,
     peak_price: float | None,
-    initial_entry_price: float = 0.0,
 ) -> bool:
     """트레일링 추적을 시작할 수준(nT 초과)에 도달했는지 판정한다."""
     if not settings.use_trailing or not t_value or t_value <= 0:
         return False
-    base_price = initial_entry_price if initial_entry_price > 0 else avg_price
-    if base_price <= 0 or peak_price is None:
+    if avg_price <= 0 or peak_price is None:
         return False
-    return peak_price >= base_price + t_value * settings.trailing_start_t
+    return peak_price >= avg_price + t_value * settings.trailing_start_t
 
 
 # ──────────────────────────────────────────────────────────────

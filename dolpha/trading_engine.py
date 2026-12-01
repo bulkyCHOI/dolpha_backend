@@ -45,7 +45,6 @@ from dolpha.theme_surge.config import DEFAULT_MAX_POSITION_PCT
 # 오래 걸려 부분체결로 오판·방치되는 사례가 있었다 — 재시도 폭을 넉넉히 둔다.
 FILL_CONFIRM_RETRIES = 8
 FILL_CONFIRM_INTERVAL_SEC = 2.0
-FILL_INITIAL_DELAY_SEC = 0.5
 
 if TYPE_CHECKING:
     from dolpha.theme_surge.exit_rules import ExitSettings
@@ -110,11 +109,6 @@ class TradingEngine:
     사용자 1명의 TradingConfig(is_active=True) 목록을 순회하며
     매매 사이클을 실행합니다.
     """
-
-    FILL_INITIAL_DELAY_SEC: float = FILL_INITIAL_DELAY_SEC
-    FILL_CONFIRM_RETRIES: int = FILL_CONFIRM_RETRIES
-    FILL_CONFIRM_INTERVAL_SEC: float = FILL_CONFIRM_INTERVAL_SEC
-    FILL_CONFIRM_DELAY_SEC: float = FILL_CONFIRM_INTERVAL_SEC
 
     # 분봉 백필 이력은 클래스 레벨로 공유한다.
     # 사이클마다 엔진 인스턴스가 새로 만들어지므로 인스턴스 속성으로 두면
@@ -1579,16 +1573,6 @@ class TradingEngine:
             return avg_price, "이월 본전"
         return stop, "눌림저점"
 
-    def _theme_initial_entry_price(self, config: TradingConfig, avg_price: float) -> float:
-        """현재 보유 라운드의 1차 진입 체결가를 반환합니다 (피라미딩 시 목표가·트레일링 기준점 고정용)."""
-        buy_entries = list(self._buy_entries(config))
-        if buy_entries:
-            first_price = float(buy_entries[0].filled_price or buy_entries[0].order_price or 0)
-            if first_price > 0:
-                return first_price
-        swing_high = getattr(config, "theme_swing_high", None) or config.entry_point
-        return float(swing_high or avg_price or 0.0)
-
     def _evaluate_theme_exit(
         self, config: TradingConfig, current_price: float, holding_info: dict
     ):
@@ -1599,7 +1583,6 @@ class TradingEngine:
         """
         from dolpha.theme_surge.exit_rules import (
             ExitDecision,
-            PositionState,
             evaluate_exit,
             fetch_bars,
             is_trailing_triggered,
@@ -1613,7 +1596,6 @@ class TradingEngine:
             return cached[1]
 
         avg_price = holding_info["avg_price"]
-        initial_entry_price = self._theme_initial_entry_price(config, avg_price)
         settings = self._theme_exit_settings()
         now = tz.localtime()
 
@@ -1629,11 +1611,7 @@ class TradingEngine:
 
         # nT 초과 도달 여부를 기록해 둔다 (한 번 시작하면 되돌리지 않는다)
         if not config.theme_trailing_started and is_trailing_triggered(
-            settings,
-            avg_price,
-            config.theme_t_value,
-            config.trailing_stop_peak_price,
-            initial_entry_price=initial_entry_price,
+            settings, avg_price, config.theme_t_value, config.trailing_stop_peak_price
         ):
             config.theme_trailing_started = True
             config.save(update_fields=["theme_trailing_started"])
@@ -1668,23 +1646,6 @@ class TradingEngine:
         overnight_hold = bool(overnight_signal and overnight_signal.should_hold)
         stop_price, stop_label = self._theme_effective_stop(config, settings, avg_price, days_held)
 
-        completed_stages = list(config.staged_exit_completed_stages or [])
-        position = PositionState(
-            avg_price=avg_price,
-            current_price=current_price,
-            stop_price=stop_price,
-            t_value=config.theme_t_value,
-            peak_price=config.trailing_stop_peak_price,
-            completed_stages=completed_stages,
-            completed_exit_stages=len(completed_stages),
-            trailing_started=config.theme_trailing_started,
-            trailing_line=trailing_line,
-            days_held=days_held,
-            overnight_hold=overnight_hold,
-            stop_label=stop_label,
-            initial_entry_price=initial_entry_price,
-        )
-
         try:
             decision = evaluate_exit(
                 settings,
@@ -1694,14 +1655,12 @@ class TradingEngine:
                 stop_label=stop_label,
                 t_value=config.theme_t_value,
                 peak_price=config.trailing_stop_peak_price,
-                completed_stages=completed_stages,
+                completed_stages=list(config.staged_exit_completed_stages or []),
                 trailing_started=config.theme_trailing_started,
                 trailing_line=trailing_line,
                 now=now,
                 days_held=days_held,
                 overnight_hold=overnight_hold,
-                initial_entry_price=initial_entry_price,
-                position=position,
             )
         except Exception as e:
             print(f"[{config.stock_name}] 급등테마주 청산 판정 오류: {e}")
@@ -3048,54 +3007,30 @@ class TradingEngine:
         """주문번호로 실제 체결 현황을 확인한다.
 
         접수(rt_cd=0)는 체결이 아니다. 시장가 주문도 호가를 소진하며 나눠 체결되므로
-        실제 수량·평균가는 조회로만 알 수 있다. 접수 직후 첫 호가 몇 주만 먼저 체결된
-        상태에서 곧바로 반환하면 호출부가 잔량(90%+)을 즉시 취소해 버리므로,
-        전량 체결(또는 잔량 0 / 취소 종결)될 때까지 재시도 루프 동안 기다린다.
+        실제 수량·평균가는 조회로만 알 수 있다. 접수 직후에는 조회에 아직 안 잡히는
+        경우가 있어 몇 번 재시도한다.
 
         Returns:
             체결 현황 dict, 또는 끝내 확인하지 못했으면 None('체결 0' 이 아니라 '미상').
         """
-        last_partial_fill: dict | None = None
-        for attempt in range(self.FILL_CONFIRM_RETRIES):
-            if attempt == 0:
-                if self.FILL_INITIAL_DELAY_SEC > 0:
-                    time.sleep(self.FILL_INITIAL_DELAY_SEC)
-            else:
-                time.sleep(self.FILL_CONFIRM_INTERVAL_SEC)
+        for attempt in range(FILL_CONFIRM_RETRIES):
+            if attempt:
+                time.sleep(FILL_CONFIRM_INTERVAL_SEC)
             try:
                 fill = KIS.GetOrderFill(
                     order_no, self._credential_for(config), stock_code=stock_code
                 )
-            except StopIteration:
-                if last_partial_fill is not None:
-                    break
-                return None
             except Exception as e:  # noqa: BLE001
                 print(f"[{config.stock_name}] 체결 조회 오류: {e}")
                 continue
             if fill and fill["filled_qty"] > 0:
-                if (
-                    expected_qty <= 0
-                    or fill["filled_qty"] >= expected_qty
-                    or fill.get("remain_qty", 0) == 0
-                    or fill.get("cancelled", False)
-                ):
-                    if fill["filled_qty"] < expected_qty:
-                        order_log(
-                            f"[부분체결] {config.stock_name}({stock_code})"
-                            f" {fill['filled_qty']}/{expected_qty}주 체결"
-                            f" @ {fill['avg_price']:,}원 (잔여 {fill.get('remain_qty', 0)}주)"
-                        )
-                    return fill
-                last_partial_fill = fill
-
-        if last_partial_fill is not None:
-            order_log(
-                f"[부분체결] {config.stock_name}({stock_code})"
-                f" {last_partial_fill['filled_qty']}/{expected_qty}주 체결"
-                f" @ {last_partial_fill['avg_price']:,}원 (잔여 {last_partial_fill.get('remain_qty', 0)}주)"
-            )
-            return last_partial_fill
+                if fill["filled_qty"] < expected_qty:
+                    order_log(
+                        f"[부분체결] {config.stock_name}({stock_code})"
+                        f" {fill['filled_qty']}/{expected_qty}주 체결"
+                        f" @ {fill['avg_price']:,}원 (잔여 {fill['remain_qty']}주)"
+                    )
+                return fill
 
         order_log(
             f"[체결미확인] {config.stock_name}({stock_code}) 주문 {order_no}"

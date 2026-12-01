@@ -18,7 +18,6 @@ from datetime import date as date_cls, datetime
 from .config import (
     ENTRY_LOOKBACK_BARS,
     ENTRY_MAX_BAR_AGE_MIN,
-    ENTRY_MAX_RISE_FROM_OPEN_PCT,
     ENTRY_MIN_BARS,
     FOREIGN_REQUIRE_INCREASING,
     MORNING_LOOKBACK_BARS,
@@ -89,11 +88,9 @@ def check_theme_surge_entry(
             ),
         )
 
-    is_regular_session = len(minute_bars) >= ENTRY_MIN_BARS
-
     # 세션 분기: 모닝 세션 vs 레귤러 세션
-    if not is_regular_session:
-        # 모닝 세션(6~26봉): 당일 시초가(09:00 Open) 무결성을 위해 전체 minute_bars 사용
+    if len(minute_bars) < ENTRY_MIN_BARS:
+        # 모닝 세션(6~44봉): 당일 시초가(09:00 Open) 무결성을 위해 전체 minute_bars 사용
         window = minute_bars
         swing = find_morning_high(window)
         if swing is None:
@@ -105,7 +102,7 @@ def check_theme_surge_entry(
         window = minute_bars[-ENTRY_LOOKBACK_BARS:]
         swing = find_last_swing_high(window)
 
-        # 세션 전환기에 스윙 고점 미탐지 시 모닝 고점으로 완충 폴백
+        # 세션 전환기(45~60봉, 09:45~10:00)에 스윙 고점이 우측 20봉 미충족으로 미탐지 시 모닝 고점으로 완충 폴백
         if swing is None and len(minute_bars) <= 60:
             morning_swing = find_morning_high(minute_bars)
             if morning_swing is not None:
@@ -131,25 +128,6 @@ def check_theme_surge_entry(
             volume_ratio=breakout.volume_ratio,
             has_breakout=breakout.is_valid,
         )
-
-    if is_regular_session:
-        day_open = float(minute_bars[0].get("open") or 0)
-        if day_open > 0 and pullback.low > 0:
-            rise_pct = (pullback.low - day_open) / day_open * 100.0
-            if rise_pct > ENTRY_MAX_RISE_FROM_OPEN_PCT:
-                return EntryDecision(
-                    passed=False,
-                    reason=(
-                        f"과열 구간 추격 제한 (눌림저점이 시가 대비 +{rise_pct:.1f}%"
-                        f" > {ENTRY_MAX_RISE_FROM_OPEN_PCT}%)"
-                    ),
-                    prev_high=swing.price,
-                    pullback_low=pullback.low,
-                    pullback_pct=pullback.depth_pct,
-                    volume_ratio=breakout.volume_ratio,
-                    has_pullback=True,
-                    has_breakout=breakout.is_valid,
-                )
 
     if not breakout.is_valid:
         return EntryDecision(
