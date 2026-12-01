@@ -10,14 +10,17 @@
 from __future__ import annotations
 
 import datetime as dt
+import glob
 import math
 import os
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import django
+import openpyxl
 import pytz
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -130,6 +133,46 @@ def load_all_data():
             "volume": float(row["volume"]),
         })
 
+    # 2-1. 엑셀 백필 데이터 병합 (/Users/jaesungchoi/Project/Dolpha/backtest_data/minute/*.xlsx)
+    excel_dir = Path("/Users/jaesungchoi/Project/Dolpha/backtest_data/minute")
+    if excel_dir.exists():
+        excel_loaded = 0
+        for xlsx_path in sorted(excel_dir.glob("????-??-??.xlsx")):
+            try:
+                d_val = dt.date.fromisoformat(xlsx_path.stem)
+                wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+                for sheet_name in wb.sheetnames:
+                    if sheet_name == "_init_":
+                        continue
+                    key = (d_val, sheet_name)
+                    if key in bars_by_key and len(bars_by_key[key]) > 0:
+                        continue
+                    ws = wb[sheet_name]
+                    rows_iter = ws.iter_rows(values_only=True)
+                    header = next(rows_iter, None)
+                    if not header:
+                        continue
+                    parsed = []
+                    for r in rows_iter:
+                        if not r or not r[0]:
+                            continue
+                        dt_obj = dt.datetime.strptime(str(r[0]), "%Y-%m-%d %H:%M:%S")
+                        parsed.append({
+                            "dt": KST.localize(dt_obj),
+                            "open": float(r[1] or 0),
+                            "high": float(r[2] or 0),
+                            "low": float(r[3] or 0),
+                            "close": float(r[4] or 0),
+                            "volume": float(r[5] or 0),
+                        })
+                    if parsed:
+                        bars_by_key[key] = parsed
+                        excel_loaded += 1
+                wb.close()
+            except Exception as e:
+                print(f"   [WARN] 엑셀 로드 실패 ({xlsx_path.name}): {e}")
+        print(f"   - 엑셀 백필 병합 세트: {excel_loaded}개")
+
     candidates_by_slot: dict[tuple[dt.date, dt.time, str], list[dict]] = defaultdict(list)
     cand_qs = ThemeLeaderCandidate.objects.filter(
         date__gte=dt.date(2026, 8, 18)
@@ -199,15 +242,15 @@ def _find_swing_high(bars: list[dict], cfg: StrategyConfig) -> Optional[tuple[in
     exclude_last = 1
     r_win = cfg.pivot_right_window
     l_win = cfg.pivot_window
+    min_left = 3  # PIVOT_MIN_LEFT_BARS
     last_idx = len(bars) - exclude_last - r_win
-    for i in range(last_idx, l_win - 1, -1):
+    for i in range(last_idx, min_left - 1, -1):
         cand_high = bars[i]["high"]
-        left_max = max(bars[j]["high"] for j in range(i - l_win, i))
+        left = [bars[j]["high"] for j in range(max(0, i - l_win), i)]
         right_bars = bars[i + 1 : len(bars) - exclude_last]
-        if not right_bars:
+        if len(left) < min_left or not right_bars:
             continue
-        right_max = max(b["high"] for b in right_bars)
-        if cand_high >= left_max and cand_high > right_max:
+        if cand_high >= max(left) and cand_high > max(b["high"] for b in right_bars):
             return i, cand_high
     return None
 
