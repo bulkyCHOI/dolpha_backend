@@ -1,5 +1,9 @@
+import atexit
+import fcntl
+import logging
 import os
 import sys
+import threading
 import traceback
 from datetime import datetime, date, timedelta
 
@@ -443,6 +447,114 @@ def _start_sleep_watchdog(get_scheduler_fn, restart_fn):
 
 
 _current_scheduler = None
+_scheduler_lock = threading.Lock()
+_scheduler_lock_fd = None
+_atexit_registered = False
+_shutdown_handler_registered = False
+_logger = logging.getLogger("myweb.scheduler")
+
+
+def _get_lock_path() -> str:
+    return os.environ.get("DOLPHA_SCHEDULER_LOCK_PATH", "/tmp/dolpha_scheduler.lock")
+
+
+def acquire_scheduler_lock() -> bool:
+    """두 프로세스에서 동시에 스케줄러가 뜨지 않도록 논블로킹 파일 락을 획득한다."""
+    global _scheduler_lock_fd
+    if _scheduler_lock_fd is not None:
+        return True
+    lock_path = _get_lock_path()
+    fd = open(lock_path, "a+")
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fd.seek(0)
+        fd.truncate()
+        fd.write(str(os.getpid()))
+        fd.flush()
+        _scheduler_lock_fd = fd
+        return True
+    except OSError:
+        fd.close()
+        return False
+
+
+def release_scheduler_lock():
+    """획득한 스케줄러 파일 락을 해제한다."""
+    global _scheduler_lock_fd
+    if _scheduler_lock_fd is None:
+        return
+    try:
+        fcntl.flock(_scheduler_lock_fd.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        _scheduler_lock_fd.close()
+    except OSError:
+        pass
+    _scheduler_lock_fd = None
+
+
+def shutdown_scheduler():
+    """프로세스 종료·리로드 시 스케줄러와 파일 락을 안전하게 정리한다."""
+    global _current_scheduler
+    scheduler = _current_scheduler
+    _current_scheduler = None
+    if scheduler is not None:
+        try:
+            if getattr(scheduler, "running", False):
+                scheduler.shutdown(wait=False)
+        except Exception as e:
+            _logger.error("[스케줄러] 종료 중 오류(무시): %s", e)
+    release_scheduler_lock()
+
+
+class _ShutdownErrorLogHandler(logging.Handler):
+    """APScheduler의 'cannot schedule new futures after shutdown' 감지 시 크래시 루프를 끊는다."""
+
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self._handling = False
+
+    def emit(self, record):
+        if self._handling:
+            return
+        msg = record.getMessage()
+        exc_text = ""
+        if record.exc_info and record.exc_info[1]:
+            exc_text = str(record.exc_info[1])
+        if "cannot schedule new futures after shutdown" in msg or "cannot schedule new futures after shutdown" in exc_text:
+            self._handling = True
+            try:
+                _logger.error(
+                    "[스케줄러] Executor 셧다운 상태 감지(리로드/종료). 크래시 루프 방지를 위해 스케줄러를 중지합니다."
+                )
+                shutdown_scheduler()
+            finally:
+                self._handling = False
+
+
+def _ensure_shutdown_log_handler():
+    global _shutdown_handler_registered
+    if _shutdown_handler_registered:
+        return
+    ap_logger = logging.getLogger("apscheduler.scheduler")
+    ap_logger.addHandler(_ShutdownErrorLogHandler())
+    _shutdown_handler_registered = True
+
+
+def get_scheduler_status() -> dict:
+    """현재 스케줄러 실행 상태와 등록된 작업 목록(다음 실행 시각 포함)을 반환한다."""
+    scheduler = _current_scheduler
+    if scheduler is None or not getattr(scheduler, "running", False):
+        return {"running": False, "jobs": []}
+    jobs = []
+    for job in scheduler.get_jobs():
+        next_run = getattr(job, "next_run_time", None)
+        jobs.append({
+            "id": job.id,
+            "next_run_time": next_run.isoformat() if next_run else None,
+        })
+    return {"running": True, "jobs": jobs}
 _watchdog_started = False
 
 
@@ -551,8 +663,25 @@ def _run_pipeline_2005():
 
 
 def start():
-    global _current_scheduler, _watchdog_started
-    scheduler = BackgroundScheduler(timezone="Asia/Seoul")  # 시간대 설정
+    global _current_scheduler, _watchdog_started, _atexit_registered
+    with _scheduler_lock:
+        if _current_scheduler is not None:
+            if getattr(_current_scheduler, "running", False):
+                _slog("[스케줄러] 이미 실행 중이므로 중복 시작을 건너뜁니다.")
+                return _current_scheduler
+            # 셧다운된 기존 스케줄러 인스턴스는 재사용하지 않고 폐기한다
+            _current_scheduler = None
+
+        if not acquire_scheduler_lock():
+            _slog("[스케줄러] 다른 프로세스가 이미 스케줄러 락을 보유 중이므로 시작을 건너뜁니다.")
+            return None
+
+        _ensure_shutdown_log_handler()
+        if not _atexit_registered:
+            atexit.register(shutdown_scheduler)
+            _atexit_registered = True
+
+        scheduler = BackgroundScheduler(timezone="Asia/Seoul")  # 시간대 설정
     scheduler.add_jobstore(
         DjangoJobStore(), "default"
     )  # Django ORM을 작업 저장소로 사용
@@ -686,6 +815,12 @@ def start():
     _current_scheduler = scheduler
     print("Scheduler started!", file=sys.stdout)
 
+    status = get_scheduler_status()
+    job_summary = ", ".join(
+        f"{j['id']}({j['next_run_time']})" for j in status["jobs"]
+    )
+    _slog(f"[스케줄러] 시작 완료 (pid={os.getpid()}, jobs={len(status['jobs'])}): {job_summary}")
+
     run_catchup_pipeline_if_needed()  # 콜드 스타트 시 누락 데이터 보정
 
     if not _watchdog_started:
@@ -694,3 +829,4 @@ def start():
             get_scheduler_fn=lambda: _current_scheduler,
             restart_fn=start,
         )
+    return scheduler
