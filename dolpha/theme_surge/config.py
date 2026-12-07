@@ -76,12 +76,13 @@ def get_leader_min_trading_value(slot_or_time: time | None = None) -> int:
 
 
 # ── 모닝 세션 파라미터 (09:00 ~ 09:45 이전 빠른 진입) ────────
+MORNING_ENTRY_START_TIME = time(9, 10) # 모닝 진입 판정 시작 시각 (KST)
 MORNING_MIN_BARS = 6                   # 모닝 판정에 필요한 최소 분봉 개수
 MORNING_LOOKBACK_BARS = 30             # 모닝 탐색 구간(분봉 개수)
 MORNING_PEAK_MIN_RISE_PCT = 2.0        # 시초가 대비 고점 최소 상승폭(%)
-MORNING_PULLBACK_MIN_BARS = 2          # 모닝 눌림 최소 봉 수
+MORNING_PULLBACK_MIN_BARS = 3          # 모닝 눌림 최소 봉 수
 MORNING_PULLBACK_MAX_BARS = 12         # 모닝 눌림 최대 봉 수
-MORNING_PULLBACK_MIN_PCT = 0.5         # 모닝 눌림 최소 깊이(%) — P1: 1.0→0.5 (얕은 눌림 회복)
+MORNING_PULLBACK_MIN_PCT = 1.0         # 모닝 눌림 최소 깊이(%)
 MORNING_PULLBACK_MAX_PCT = 4.5         # 모닝 눌림 최대 깊이(%)
 MORNING_PULLBACK_VOLUME_RATIO_MAX = 1.0   # 모닝 눌림 거래량 비율 상한 — P1: 0.85→1.0
 MORNING_BREAKOUT_VOLUME_RATIO_MIN = 2.0   # 모닝 돌파 거래량 비율 하한

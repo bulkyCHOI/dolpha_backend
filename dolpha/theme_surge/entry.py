@@ -13,13 +13,14 @@ TradingEngine 이 매 분 호출한다. 3단 조건을 모두 만족해야 진�
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date as date_cls, datetime
+from datetime import date as date_cls, datetime, time as time_cls
 
 from .config import (
     ENTRY_LOOKBACK_BARS,
     ENTRY_MAX_BAR_AGE_MIN,
     ENTRY_MIN_BARS,
     FOREIGN_REQUIRE_INCREASING,
+    MORNING_ENTRY_START_TIME,
     MORNING_LOOKBACK_BARS,
     MORNING_MIN_BARS,
 )
@@ -75,6 +76,16 @@ def check_theme_surge_entry(
         return EntryDecision(
             passed=False,
             reason=f"분봉 부족 ({len(minute_bars)}봉 < {MORNING_MIN_BARS}봉)",
+        )
+
+    last_bar_time = _parse_bar_time(minute_bars[-1])
+    if last_bar_time is not None and last_bar_time < MORNING_ENTRY_START_TIME:
+        return EntryDecision(
+            passed=False,
+            reason=(
+                f"모닝 진입 시작 전 ({minute_bars[-1]['time']}"
+                f" < {MORNING_ENTRY_START_TIME.strftime('%H:%M')})"
+            ),
         )
 
     stale_min = _bar_age_minutes(minute_bars[-1])
@@ -180,6 +191,18 @@ def check_theme_surge_entry(
         has_breakout=True,
         has_foreign_buying=True,
     )
+
+
+def _parse_bar_time(bar: dict) -> time_cls | None:
+    """분봉 dict 의 'time'('HH:MM') 을 time 객체로 파싱한다."""
+    raw = bar.get("time")
+    if not isinstance(raw, str):
+        return None
+    try:
+        hour, minute = (int(part) for part in raw.split(":"))
+        return time_cls(hour, minute)
+    except (ValueError, TypeError):
+        return None
 
 
 def _bar_age_minutes(last_bar: dict) -> float | None:
