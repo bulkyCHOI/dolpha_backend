@@ -116,6 +116,7 @@ class TradingEngine:
     # max_instances=1 스케줄러가 나머지 분을 통째로 스킵한다.
     _backfill_done_date: str = ""
     _backfilled_at: dict[str, datetime] = {}
+    _post_close_backfill_date: str = ""
     # 오버나이트 관련 캐시는 모두 KST 날짜 기준으로 하루 한 번만 계산한다.
     #  _overnight_decision: (config.id, KST date) → 이월 여부 (매 사이클 재평가·중복 조회 방지)
     #  _days_held_cache:    (config.id, KST date) → 보유 거래일 수 (달력 루프·휴장일 조회 반복 방지)
@@ -2862,15 +2863,14 @@ class TradingEngine:
 
     def _collect_prev_minute_bar(self, stock_code: str) -> None:
         """
-        현재 시각 기준 1분 전 완성된 분봉을 KIS API에서 조회해 DB에 upsert.
-        예: 09:04:31 실행 → 09:03봉(09:03:00~09:03:59) 저장.
+        현재 시각 기준 1분 전 완성된 분봉을 KIS API에서 단 1페이지(30봉)만 조회해
+        직전 봉 및 30봉 내 DB에 없는 확정봉을 함께 저장한다.
         """
         from pytz import timezone as pytz_tz
-        from dolpha.kis.minute import GetMinuteOhlcvKR
+        from dolpha.kis.minute import GetMinuteOhlcvRecentKR
 
         try:
             now_kst = datetime.now(pytz_tz("Asia/Seoul"))
-            # 1분 전 봉의 HHMMSS (초는 00으로 정규화)
             prev_dt = now_kst.replace(second=0, microsecond=0) - timedelta(minutes=1)
             prev_hhmmss = prev_dt.strftime("%H%M%S")
 
@@ -2878,27 +2878,57 @@ class TradingEngine:
             if not ("090000" <= prev_hhmmss <= "153000"):
                 return
 
-            # end_hhmmss = prev_hhmmss 기준으로 단 1페이지만 조회 (30봉 중 해당 봉 추출)
-            bars = GetMinuteOhlcvKR(stock_code, end_hhmmss=prev_hhmmss)
-            target_time_str = prev_dt.strftime("%H:%M")
-            bar = next((b for b in bars if b.get("time") == target_time_str), None)
-            if not bar or bar.get("volume", 0) <= 0:
+            # 최신 1페이지(최대 30봉)만 단 1회 조회
+            bars = GetMinuteOhlcvRecentKR(stock_code, end_hhmmss=prev_hhmmss)
+            if not bars:
                 return
 
-            # naive datetime 사용: Django USE_TZ=True 환경에서
-            # settings.TIME_ZONE(=Asia/Seoul)으로 자동 해석되어 UTC로 저장됨
-            bar_dt_naive = prev_dt.replace(tzinfo=None)
-            StockMinuteOhlcv.objects.update_or_create(
-                stock_code=stock_code,
-                bar_datetime=bar_dt_naive,
-                defaults={
-                    "open": bar["open"],
-                    "high": bar["high"],
-                    "low": bar["low"],
-                    "close": bar["close"],
-                    "volume": bar["volume"],
-                },
+            prev_dt_naive = prev_dt.replace(tzinfo=None)
+            today_prefix = prev_dt_naive.strftime("%Y-%m-%d")
+
+            candidates: list[tuple[datetime, dict]] = []
+            for bar in bars:
+                if (bar.get("volume") or 0) <= 0:
+                    continue
+                raw_dt = bar.get("datetime", "")
+                if not raw_dt.startswith(today_prefix):
+                    continue
+                bar_time = bar.get("time", "")
+                if not ("09:00" <= bar_time <= "15:29"):
+                    continue
+                try:
+                    bar_dt_naive = datetime.strptime(raw_dt, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+                if bar_dt_naive > prev_dt_naive:
+                    continue
+                candidates.append((bar_dt_naive, bar))
+
+            if not candidates:
+                return
+
+            candidate_dts = [dt for dt, _ in candidates]
+            existing_dts = set(
+                StockMinuteOhlcv.objects.filter(
+                    stock_code=stock_code,
+                    bar_datetime__in=candidate_dts,
+                ).values_list("bar_datetime", flat=True)
             )
+
+            for bar_dt_naive, bar in candidates:
+                if bar_dt_naive in existing_dts and bar_dt_naive != prev_dt_naive:
+                    continue
+                StockMinuteOhlcv.objects.update_or_create(
+                    stock_code=stock_code,
+                    bar_datetime=bar_dt_naive,
+                    defaults={
+                        "open": bar["open"],
+                        "high": bar["high"],
+                        "low": bar["low"],
+                        "close": bar["close"],
+                        "volume": bar["volume"],
+                    },
+                )
         except Exception as e:
             print(f"[{stock_code}] 분봉 수집 오류: {e}")
 
@@ -2965,7 +2995,11 @@ class TradingEngine:
             return False
 
         age = self.last_bar_age_minutes(stock_code)
-        return age is None or age > BACKFILL_STALE_MINUTES
+        if age is None or age > BACKFILL_STALE_MINUTES:
+            return True
+
+        from dolpha.data_quality import detect_minute_bar_gaps
+        return detect_minute_bar_gaps(stock_code, now=now)["has_gap"]
 
     def _run_backfills(self) -> None:
         """대상 종목의 당일 분봉을 필요한 것만 백필합니다.
@@ -2978,6 +3012,11 @@ class TradingEngine:
         today_str = now.strftime("%Y-%m-%d")
         if TradingEngine._backfill_done_date != today_str:
             TradingEngine._backfill_done_date = today_str
+            TradingEngine._backfilled_at = {}
+
+        # 장 마감 후(15:31 이후) 1회 정리 백필: 쿨다운을 초기화해 당일 중간/마감 누락분을 정리
+        if now.strftime("%H:%M") >= "15:31" and TradingEngine._post_close_backfill_date != today_str:
+            TradingEngine._post_close_backfill_date = today_str
             TradingEngine._backfilled_at = {}
 
         done = failed = 0

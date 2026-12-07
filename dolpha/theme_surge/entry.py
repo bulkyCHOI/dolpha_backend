@@ -30,6 +30,7 @@ from .patterns import (
     analyze_morning_breakout,
     analyze_morning_pullback,
     analyze_pullback,
+    fill_minute_bar_gaps,
     find_last_swing_high,
     find_morning_high,
 )
@@ -98,6 +99,8 @@ def check_theme_surge_entry(
                 f" {stale_min:.0f}분 경과 > {ENTRY_MAX_BAR_AGE_MIN}분) — 판정 보류"
             ),
         )
+
+    minute_bars = fill_minute_bar_gaps(minute_bars)
 
     # 세션 분기: 모닝 세션 vs 레귤러 세션
     if len(minute_bars) < ENTRY_MIN_BARS:

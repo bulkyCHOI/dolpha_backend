@@ -32,6 +32,69 @@ _PATH = "uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice"
 _TR_ID = "FHKST03010200"
 
 
+def _parse_minute_rows(rows: list[dict]) -> list[dict]:
+    """KIS 분봉 output2 원시 행을 정규화된 dict 리스트(시간 오름차순)로 변환."""
+    parsed: dict[str, dict] = {}
+    for r in rows:
+        hhmmss = r.get("stck_cntg_hour")
+        ymd = r.get("stck_bsop_date")
+        if not hhmmss or not ymd:
+            continue
+        key = f"{ymd}{hhmmss}"
+        if key in parsed:
+            continue
+        try:
+            parsed[key] = {
+                "datetime": f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]} {hhmmss[:2]}:{hhmmss[2:4]}:00",
+                "time": f"{hhmmss[:2]}:{hhmmss[2:4]}",
+                "open": float(r.get("stck_oprc", 0) or 0),
+                "high": float(r.get("stck_hgpr", 0) or 0),
+                "low": float(r.get("stck_lwpr", 0) or 0),
+                "close": float(r.get("stck_prpr", 0) or 0),
+                "volume": float(r.get("cntg_vol", 0) or 0),
+            }
+        except (ValueError, TypeError):
+            continue
+    return sorted(parsed.values(), key=lambda x: x["datetime"])
+
+
+def GetMinuteOhlcvRecentKR(stock_code: str, end_hhmmss: Optional[str] = None) -> list[dict]:
+    """
+    KIS API로 국내 주식 당일 분봉 최신 1페이지(최대 30봉)만 조회.
+
+    페이지네이션 없이 단 1회만 호출하므로 실시간 분봉 수집 시 TPS 초과를 방지한다.
+    """
+    url = f"{get_url_base('REAL')}/{_PATH}"
+    headers = GetHeaders(tr_id=_TR_ID, mode="REAL")
+
+    if end_hhmmss is None:
+        end_hhmmss = min(datetime.now().strftime("%H%M%S"), "200000")
+
+    params = {
+        "FID_ETC_CLS_CODE": "",
+        "FID_COND_MRKT_DIV_CODE": "J",
+        "FID_INPUT_ISCD": stock_code,
+        "FID_INPUT_HOUR_1": end_hhmmss,
+        "FID_PW_DATA_INCU_YN": "N",
+    }
+
+    res = kis_get_with_retry(url, headers=headers, params=params, timeout=15, account="REAL")
+    if res.status_code != 200:
+        print(f"[KIS 분봉] HTTP {res.status_code}: {res.text[:200]}")
+        return []
+
+    body = res.json()
+    if body.get("rt_cd") != "0":
+        print(f"[KIS 분봉] rt_cd != 0: {body.get('msg1', body.get('msg_cd'))}")
+        return []
+
+    rows = body.get("output2", [])
+    if not rows:
+        return []
+
+    return _parse_minute_rows(rows)
+
+
 def GetMinuteOhlcvKR(stock_code: str, end_hhmmss: Optional[str] = None) -> list[dict]:
     """
     KIS API로 국내 주식 당일 분봉 OHLCV 조회.

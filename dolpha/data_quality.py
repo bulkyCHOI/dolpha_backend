@@ -212,6 +212,45 @@ def _fetch_minute_bars_with_retry(
     return []
 
 
+def detect_minute_bar_gaps(
+    stock_code: str,
+    target_date: Optional[date] = None,
+    now: Optional[datetime] = None,
+) -> dict:
+    """당일(또는 지정일) 정규장(09:00~15:29) 기대 봉수 대비 DB 보유 봉수 및 중간 누락 여부를 반환."""
+    from myweb.models import StockMinuteOhlcv
+
+    if now is None:
+        now = datetime.now()
+    if target_date is None:
+        target_date = now.date()
+
+    market_open = datetime.combine(target_date, datetime.min.time()).replace(hour=9, minute=0)
+    market_close_last = datetime.combine(target_date, datetime.min.time()).replace(hour=15, minute=29)
+
+    if target_date < now.date():
+        end_dt = market_close_last
+    else:
+        last_completed = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+        if last_completed < market_open:
+            return {"expected": 0, "actual": 0, "missing": 0, "has_gap": False}
+        end_dt = min(last_completed, market_close_last)
+
+    expected = int((end_dt - market_open).total_seconds() // 60) + 1
+    actual = StockMinuteOhlcv.objects.filter(
+        stock_code=stock_code,
+        bar_datetime__gte=market_open,
+        bar_datetime__lte=end_dt,
+    ).count()
+    missing = max(0, expected - actual)
+    return {
+        "expected": expected,
+        "actual": actual,
+        "missing": missing,
+        "has_gap": missing > 0,
+    }
+
+
 def backfill_minute_bars(stock_code: str, target_date: Optional[date] = None) -> int:
     """
     당일(또는 지정 날짜)의 누락된 분봉 데이터를 KIS API로 채웁니다.
