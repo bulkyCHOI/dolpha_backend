@@ -53,6 +53,7 @@ from .patterns import (
     analyze_morning_breakout,
     analyze_morning_pullback,
     analyze_pullback,
+    fill_minute_bar_gaps,
     find_last_swing_high,
     find_morning_high,
 )
@@ -324,7 +325,7 @@ def _best_window(
 
     for offset in CUTOFF_OFFSETS_MIN:
         cutoff = _chart_time(minute + timedelta(minutes=offset))
-        visible = [bar for bar in bars if bar["time"] < cutoff]
+        visible = fill_minute_bar_gaps([bar for bar in bars if bar["time"] < cutoff])
         if len(visible) < MORNING_MIN_BARS:
             continue
 

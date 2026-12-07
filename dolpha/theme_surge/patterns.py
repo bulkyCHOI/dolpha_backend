@@ -97,6 +97,51 @@ def find_last_swing_high(
     return None
 
 
+def fill_minute_bar_gaps(bars: list[dict]) -> list[dict]:
+    """메모리상 분봉 리스트에서 누락된 분을 직전 종가, volume=0 봉으로 채운다.
+
+    첫 봉부터 마지막 봉 사이의 빈 분만 보간하며, 마지막 봉 이후는 채우지 않는다.
+    DB에는 저장하지 않는다.
+    """
+    if len(bars) < 2:
+        return list(bars)
+
+    def _to_min(bar: dict) -> int | None:
+        t = bar.get("time", "")
+        if len(t) >= 5 and t[2] == ":":
+            try:
+                return int(t[:2]) * 60 + int(t[3:5])
+            except ValueError:
+                return None
+        return None
+
+    filled: list[dict] = [bars[0]]
+    for bar in bars[1:]:
+        prev = filled[-1]
+        prev_m = _to_min(prev)
+        curr_m = _to_min(bar)
+        if prev_m is not None and curr_m is not None and curr_m > prev_m + 1:
+            prev_close = prev["close"]
+            date_prefix = ""
+            if isinstance(prev.get("datetime"), str) and len(prev["datetime"]) >= 10:
+                date_prefix = prev["datetime"][:10]
+            for m in range(prev_m + 1, curr_m):
+                hhmm = f"{m // 60:02d}:{m % 60:02d}"
+                synthetic = {
+                    "time": hhmm,
+                    "open": prev_close,
+                    "high": prev_close,
+                    "low": prev_close,
+                    "close": prev_close,
+                    "volume": 0,
+                }
+                if date_prefix:
+                    synthetic["datetime"] = f"{date_prefix} {hhmm}:00"
+                filled.append(synthetic)
+        filled.append(bar)
+    return filled
+
+
 def find_morning_high(bars: list[dict], exclude_last: int = 1) -> SwingHigh | None:
     """시초가 대비 +2.0% 이상 오른 당일 고점(모닝 스윙 고점)을 찾는다.
 
