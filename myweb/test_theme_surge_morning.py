@@ -75,7 +75,8 @@ class MorningPatternTests(TestCase):
             {"time": "09:02", "open": 10250, "high": 10500, "low": 10200, "close": 10450, "volume": 2000},
             {"time": "09:03", "open": 10450, "high": 10400, "low": 10300, "close": 10350, "volume": 800},
             {"time": "09:04", "open": 10350, "high": 10350, "low": 10250, "close": 10300, "volume": 700},
-            {"time": "09:05", "open": 10300, "high": 10550, "low": 10280, "close": 10520, "volume": 2500},
+            {"time": "09:05", "open": 10300, "high": 10380, "low": 10260, "close": 10340, "volume": 650},
+            {"time": "09:06", "open": 10340, "high": 10550, "low": 10280, "close": 10520, "volume": 2500},
         ]
         swing = find_morning_high(bars, exclude_last=1)
         self.assertIsNotNone(swing)
@@ -109,12 +110,13 @@ class MorningPatternTests(TestCase):
             {"open": 10100, "high": 10500, "low": 10100, "close": 10450, "volume": 2000},
             {"open": 10450, "high": 10400, "low": 10300, "close": 10350, "volume": 500},
             {"open": 10350, "high": 10350, "low": 10250, "close": 10300, "volume": 400},
-            {"open": 10300, "high": 10550, "low": 10280, "close": 10520, "volume": 3000},
+            {"open": 10300, "high": 10380, "low": 10270, "close": 10340, "volume": 350},
+            {"open": 10340, "high": 10550, "low": 10280, "close": 10520, "volume": 3000},
         ]
         swing = SwingHigh(index=1, price=10500)
         pullback = analyze_morning_pullback(bars, swing)
         self.assertTrue(pullback.is_valid)
-        self.assertEqual(pullback.bar_count, 2)
+        self.assertEqual(pullback.bar_count, 3)
         self.assertAlmostEqual(pullback.low, 10250)
         self.assertGreater(pullback.depth_pct, 1.0)
         self.assertLess(pullback.depth_pct, 4.5)
@@ -126,7 +128,8 @@ class MorningPatternTests(TestCase):
             {"open": 10100, "high": 10500, "low": 10100, "close": 10450, "volume": 2000},
             {"open": 10450, "high": 10400, "low": 9900, "close": 9950, "volume": 500},
             {"open": 9950, "high": 10050, "low": 9920, "close": 10020, "volume": 400},
-            {"open": 10020, "high": 10550, "low": 10000, "close": 10520, "volume": 3000},
+            {"open": 10020, "high": 10100, "low": 9960, "close": 10050, "volume": 350},
+            {"open": 10050, "high": 10550, "low": 10000, "close": 10520, "volume": 3000},
         ]
         swing = SwingHigh(index=1, price=10500)
         pullback = analyze_morning_pullback(bars, swing)
@@ -140,7 +143,8 @@ class MorningPatternTests(TestCase):
             {"open": 10100, "high": 10500, "low": 10100, "close": 10450, "volume": 2000},
             {"open": 10450, "high": 10400, "low": 9975, "close": 10000, "volume": 500},
             {"open": 10000, "high": 10050, "low": 9980, "close": 10020, "volume": 400},
-            {"open": 10020, "high": 10550, "low": 10000, "close": 10520, "volume": 3000},
+            {"open": 10020, "high": 10080, "low": 9990, "close": 10050, "volume": 350},
+            {"open": 10050, "high": 10550, "low": 10000, "close": 10520, "volume": 3000},
         ]
         swing = SwingHigh(index=1, price=10500)
         pullback = analyze_morning_pullback(bars, swing)
@@ -276,12 +280,12 @@ class EntryDualModeTests(TestCase):
 
     def test_morning_session_entry_success(self):
         bars = [
-            {"time": "09:00", "open": 10000, "high": 10200, "low": 9950, "close": 10100, "volume": 1000},
-            {"time": "09:01", "open": 10100, "high": 10500, "low": 10100, "close": 10450, "volume": 2000},
-            {"time": "09:02", "open": 10450, "high": 10400, "low": 10300, "close": 10350, "volume": 400},
-            {"time": "09:03", "open": 10350, "high": 10350, "low": 10250, "close": 10300, "volume": 350},
-            {"time": "09:04", "open": 10300, "high": 10400, "low": 10280, "close": 10380, "volume": 300},
-            {"time": "09:05", "open": 10380, "high": 10550, "low": 10350, "close": 10530, "volume": 1500},
+            {"time": "09:05", "open": 10000, "high": 10200, "low": 9950, "close": 10100, "volume": 1000},
+            {"time": "09:06", "open": 10100, "high": 10500, "low": 10100, "close": 10450, "volume": 2000},
+            {"time": "09:07", "open": 10450, "high": 10400, "low": 10300, "close": 10350, "volume": 400},
+            {"time": "09:08", "open": 10350, "high": 10350, "low": 10250, "close": 10300, "volume": 350},
+            {"time": "09:09", "open": 10300, "high": 10400, "low": 10280, "close": 10380, "volume": 300},
+            {"time": "09:10", "open": 10380, "high": 10550, "low": 10350, "close": 10530, "volume": 1500},
         ]
         from unittest.mock import patch
         with patch("dolpha.theme_surge.entry._bar_age_minutes", return_value=0.0):
@@ -291,6 +295,31 @@ class EntryDualModeTests(TestCase):
         self.assertTrue(decision.has_breakout)
         self.assertEqual(decision.prev_high, 10500)
         self.assertEqual(decision.pullback_low, 10250)
+
+    def test_samsung_sds_2026_12_07_case_filtered(self):
+        """2026-12-07 삼성SDS(018260) 09:04 고점 261,000 후 09:05~06 2봉 0.77% 횡보 → 09:08 진입 차단."""
+        from unittest.mock import patch
+
+        bars = [
+            {"time": "09:00", "open": 254000, "high": 256000, "low": 253500, "close": 255500, "volume": 1000},
+            {"time": "09:01", "open": 255500, "high": 257500, "low": 255000, "close": 257000, "volume": 1200},
+            {"time": "09:02", "open": 257000, "high": 259000, "low": 256500, "close": 258500, "volume": 1500},
+            {"time": "09:03", "open": 258500, "high": 260000, "low": 258000, "close": 259500, "volume": 1800},
+            {"time": "09:04", "open": 259500, "high": 261000, "low": 259000, "close": 260500, "volume": 2500},
+            {"time": "09:05", "open": 260500, "high": 260500, "low": 259000, "close": 259500, "volume": 900},
+            {"time": "09:06", "open": 259500, "high": 260000, "low": 259000, "close": 259800, "volume": 800},
+            {"time": "09:08", "open": 259800, "high": 261500, "low": 259500, "close": 261200, "volume": 3000},
+        ]
+        # 1) 09:10 이전 진입 판정 차단
+        with patch("dolpha.theme_surge.entry._bar_age_minutes", return_value=0.0):
+            decision = check_theme_surge_entry("018260", current_price=261200, bars=bars, use_foreign_filter=False)
+        self.assertFalse(decision.passed)
+        self.assertIn("모닝 진입 시작 전", decision.reason)
+
+        # 2) 시간 조건을 배제하더라도 2봉·0.77% 횡보는 새 모닝 눌림 기준(3봉, 1.0%)에서 걸러짐
+        swing = SwingHigh(index=4, price=261000)
+        pullback = analyze_morning_pullback(bars, swing)
+        self.assertFalse(pullback.is_valid)
 
 
 class EntryChartGeometryTests(TestCase):
