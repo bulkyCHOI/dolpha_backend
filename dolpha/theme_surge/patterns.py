@@ -108,7 +108,10 @@ def fill_minute_bar_gaps(bars: list[dict]) -> list[dict]:
 
     def _to_min(bar: dict) -> int | None:
         t = bar.get("time", "")
-        if len(t) >= 5 and t[2] == ":":
+        # 차트용 분봉(entry_chart)은 time 이 epoch 초(int)다.
+        if isinstance(t, int):
+            return t // 60
+        if isinstance(t, str) and len(t) >= 5 and t[2] == ":":
             try:
                 return int(t[:2]) * 60 + int(t[3:5])
             except ValueError:
@@ -125,10 +128,11 @@ def fill_minute_bar_gaps(bars: list[dict]) -> list[dict]:
             date_prefix = ""
             if isinstance(prev.get("datetime"), str) and len(prev["datetime"]) >= 10:
                 date_prefix = prev["datetime"][:10]
+            is_epoch = isinstance(bar.get("time"), int)
             for m in range(prev_m + 1, curr_m):
-                hhmm = f"{m // 60:02d}:{m % 60:02d}"
+                hhmm = f"{(m // 60) % 24:02d}:{m % 60:02d}"
                 synthetic = {
-                    "time": hhmm,
+                    "time": m * 60 if is_epoch else hhmm,
                     "open": prev_close,
                     "high": prev_close,
                     "low": prev_close,

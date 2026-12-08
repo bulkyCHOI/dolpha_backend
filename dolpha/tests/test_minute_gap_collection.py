@@ -150,3 +150,20 @@ class FillMinuteBarGapsTests(TestCase):
         self.assertEqual(filled[2]["volume"], 0)
         # 마지막 봉 이후는 채우지 않음
         self.assertEqual(filled[-1]["time"], "09:03")
+
+
+class FillMinuteBarGapsEpochTimeTests(TestCase):
+    """entry_chart 분봉은 time 이 epoch 초(int)다 — len(int) TypeError 회귀 방지."""
+
+    def test_epoch_int_time_fills_gaps_with_int_time(self):
+        base = 1_796_000_400  # 분 경계 epoch
+        bars = [
+            {"time": base, "open": 100, "high": 101, "low": 99, "close": 100, "volume": 10},
+            {"time": base + 180, "open": 102, "high": 103, "low": 101, "close": 102, "volume": 20},
+        ]
+
+        filled = fill_minute_bar_gaps(bars)
+
+        self.assertEqual([b["time"] for b in filled], [base, base + 60, base + 120, base + 180])
+        self.assertEqual(filled[1]["close"], 100)
+        self.assertEqual(filled[1]["volume"], 0)
