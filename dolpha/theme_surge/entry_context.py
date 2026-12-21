@@ -43,10 +43,12 @@ def _kst_day_range(now: datetime) -> tuple[datetime, datetime]:
 def load_daily_stats(user, now: datetime) -> DailyStats:
     """오늘(KST) 급등테마주 매매를 라운드 단위로 집계한다.
 
-    손실 라운드: 라운드 종료 매도(전량청산·손절·트레일링) 시점까지 같은 설정의
-    오늘 매도 손익 합계가 음수인 라운드. 전일 이월 포지션이 오늘 청산된 것도 포함한다
+    손실 라운드: 종료 매도(전량청산·손절·트레일링)가 나온 라운드 중 같은 설정의
+    오늘 매도 손익 합계가 음수인 라운드. 종료 매도가 여러 행으로 분할 체결돼도
+    라운드당 1회만 센다(라운드 경계 = 같은 설정의 신규 매수 INITIAL). 전일 이월 포지션이 오늘 청산된 것도 포함한다
     (오늘 장세에서 난 손실이므로 게이트 판단에 넣는다).
     """
+    from django.db.models import Q
     from myweb.models import TradeEntry
 
     start, end = _kst_day_range(now)
@@ -60,21 +62,33 @@ def load_daily_stats(user, now: datetime) -> DailyStats:
 
     rounds_started = base.filter(trade_type="BUY", entry_type="INITIAL").count()
 
-    sells = base.filter(trade_type="SELL").order_by("filled_at").values(
-        "trading_config_id", "entry_type", "profit_loss"
-    )
+    # 분할 체결된 종료 매도(손절·전량청산이 여러 행)를 한 라운드로 묶기 위해
+    # 라운드 경계는 신규 매수(INITIAL)로만 끊고, 손실 판정은 라운드 마감 후 1회만 한다.
+    fills = base.filter(
+        Q(trade_type="SELL") | Q(trade_type="BUY", entry_type="INITIAL")
+    ).order_by("filled_at").values("trading_config_id", "trade_type", "entry_type", "profit_loss")
     running: dict[int, float] = {}
+    closed: dict[int, bool] = {}
     losses = 0
     total = 0.0
-    for row in sells:
+
+    def _settle(key: int) -> int:
+        lost = 1 if closed.get(key) and running.get(key, 0.0) < 0 else 0
+        running[key] = 0.0
+        closed[key] = False
+        return lost
+
+    for row in fills:
+        key = row["trading_config_id"]
+        if row["trade_type"] == "BUY":
+            losses += _settle(key)
+            continue
         pnl = float(row["profit_loss"] or 0.0)
         total += pnl
-        key = row["trading_config_id"]
         running[key] = running.get(key, 0.0) + pnl
         if row["entry_type"] in _TERMINAL_SELL_TYPES:
-            if running[key] < 0:
-                losses += 1
-            running[key] = 0.0
+            closed[key] = True
+    losses += sum(_settle(key) for key in list(running))
 
     return DailyStats(rounds_started=rounds_started, realized_losses=losses, realized_pnl=total)
 

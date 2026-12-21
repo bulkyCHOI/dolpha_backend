@@ -186,6 +186,37 @@ class DailyStatsTests(_EngineFixture):
         self.assertAlmostEqual(stats.realized_pnl, -100_000)
 
 
+    def test_split_terminal_fills_count_as_one_loss(self):
+        """회귀(11/30 미래에셋증권): 손절 매도가 4행으로 분할 체결돼도 손실 1회."""
+        from dolpha.theme_surge.entry_context import load_daily_stats
+
+        now = tz.localtime().replace(hour=13, minute=0)
+        at = lambda h, m, s=0: now.replace(hour=h, minute=m, second=s)  # noqa: E731
+        self._fill(self.config, "BUY", "INITIAL", at(10, 57))
+        for sec, pnl in ((24, -171_000), (33, -108_250), (40, -12_800), (47, -146_750)):
+            self._fill(self.config, "SELL", "STOP_LOSS", at(11, 14, sec), pnl)
+
+        stats = load_daily_stats(self.user, now)
+        self.assertEqual(stats.realized_losses, 1)
+        self.assertAlmostEqual(stats.realized_pnl, -438_800)
+
+    def test_reentry_same_config_counts_each_losing_round(self):
+        """같은 종목 재진입은 별도 라운드 — 두 번 손절이면 손실 2회."""
+        from dolpha.theme_surge.entry_context import load_daily_stats
+
+        now = tz.localtime().replace(hour=13, minute=0)
+        at = lambda h, m: now.replace(hour=h, minute=m)  # noqa: E731
+        self._fill(self.config, "BUY", "INITIAL", at(9, 10))
+        self._fill(self.config, "SELL", "STOP_LOSS", at(9, 20), -100_000)
+        self._fill(self.config, "SELL", "STOP_LOSS", at(9, 21), -50_000)
+        self._fill(self.config, "BUY", "INITIAL", at(10, 0))
+        self._fill(self.config, "SELL", "STOP_LOSS", at(10, 30), -70_000)
+
+        stats = load_daily_stats(self.user, now)
+        self.assertEqual(stats.realized_losses, 2)
+        self.assertAlmostEqual(stats.realized_pnl, -220_000)
+
+
 class EngineGateWiringTests(_EngineFixture):
     _PASSED = EntryDecision(
         passed=True, reason="눌림 → 돌파 (외국인 필터 미사용)", prev_high=10_000.0,
