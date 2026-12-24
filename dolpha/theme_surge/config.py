@@ -169,3 +169,12 @@ TRAILING_BAR_UNIT_MINUTES = {
     "5m": (5, "5분봉"),
     "1d": (0, "일봉"),
 }
+
+# ── 개선안 ①~③ 섀도 규칙 (research_theme_surge/REPORT.md 6.1~6.3) ──
+# 기록 전용: gate_flags["shadow_rules"] 에만 남기고 진입·주문 수량은 절대 바꾸지 않는다.
+SHADOW_MAX_STOP_DISTANCE_PCT = 3.0       # ① (현재가 − 손절가(눌림저점)) / 현재가 상한(%)
+SHADOW_CHASE_MAX_PCT = 1.0               # ① 현재가 / 전고점 − 1 상한(%)
+SHADOW_SIZING_RISK_PCT = 0.4             # ② 1차 100% 진입 시 1회 위험(계좌 대비 %)
+SHADOW_SIZING_MAX_POSITION_PCT = DEFAULT_MAX_POSITION_PCT  # ② 비중 상한(%) — 현행 20% 유지
+SHADOW_BLOCK_WINDOW_START = time(9, 30)  # ③ 신규 진입 금지 창 시작(포함)
+SHADOW_BLOCK_WINDOW_END = time(11, 0)    # ③ 신규 진입 금지 창 끝(미포함)

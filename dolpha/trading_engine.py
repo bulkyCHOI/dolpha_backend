@@ -953,6 +953,7 @@ class TradingEngine:
             evaluate_quality_filters,
             load_entry_gate_settings,
         )
+        from dolpha.theme_surge.shadow_rules import FLAGS_KEY, evaluate_shadow_rules
 
         now = tz.localtime()
         context = {
@@ -974,6 +975,16 @@ class TradingEngine:
             print(f"[{config.stock_name}] 진입 맥락 조회 오류(게이트 미적용): {e}")
             return context
 
+        # 개선안 ①~③ 섀도 — 기록만 하고 block_reason 에는 절대 반영하지 않는다.
+        try:
+            shadow = evaluate_shadow_rules(
+                current_price, decision.prev_high, decision.pullback_low,
+                now.time(), self._cycle_confirmed_capital(config),
+            )
+        except Exception as e:  # noqa: BLE001 — 섀도 계산 실패가 매매에 영향 주면 안 된다
+            print(f"[{config.stock_name}] 섀도 규칙 계산 오류: {e}")
+            shadow = {"error": str(e)[:200]}
+
         context.update(
             tics_id=theme.tics_id,
             theme_name=theme.theme_name,
@@ -984,6 +995,7 @@ class TradingEngine:
                 "risk": gate.flags,
                 "quality": quality.flags,
                 "theme_slot": theme.slot_time,
+                FLAGS_KEY: shadow,
             },
             block_reason=gate.reason or quality.reason,
         )
