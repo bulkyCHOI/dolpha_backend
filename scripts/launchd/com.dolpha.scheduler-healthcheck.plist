@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Dolpha 스케줄러 독립 헬스체크 (5분 주기). 운영 스케줄러와 별개 프로세스로 실행된다.
+  설치:
+    cp scripts/launchd/com.dolpha.scheduler-healthcheck.plist ~/Library/LaunchAgents/
+    # 텔레그램 토큰은 운영 폴더 .env 를 settings가 읽는다. python 경로만 확인한다.
+    launchctl load ~/Library/LaunchAgents/com.dolpha.scheduler-healthcheck.plist
+  장 시간이 아니면 명령이 즉시 종료되므로 상시 실행해도 된다.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.dolpha.scheduler-healthcheck</string>
+  <key>WorkingDirectory</key><string>/Users/jaesungchoi/Project/Dolpha/backend</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/jaesungchoi/.pyenv/shims/python</string>
+    <string>manage.py</string>
+    <string>scheduler_healthcheck</string>
+  </array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>StandardOutPath</key><string>/tmp/dolpha_scheduler_healthcheck.log</string>
+  <key>StandardErrorPath</key><string>/tmp/dolpha_scheduler_healthcheck.log</string>
+</dict>
+</plist>

@@ -12,23 +12,40 @@ from myweb import tasks
 
 class SchedulerLifecycleTests(SimpleTestCase):
     def setUp(self):
+        # 운영 /tmp 로그·락을 건드리지 않도록 임시 경로로 격리
+        self._tmp = tempfile.TemporaryDirectory()
+        self._patches = [
+            patch.object(tasks, "SCHEDULER_LOG", os.path.join(self._tmp.name, "scheduler.log")),
+            patch.dict(os.environ, {"DOLPHA_SCHEDULER_LOCK_PATH": os.path.join(self._tmp.name, "lock")}),
+        ]
+        for p in self._patches:
+            p.start()
         tasks.shutdown_scheduler()
 
     def tearDown(self):
         tasks.shutdown_scheduler()
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
 
     @override_settings(SCHEDULER_DEFAULT=True)
     def test_should_start_scheduler_runserver_and_management_commands(self):
-        self.assertFalse(should_start_scheduler(argv=["manage.py", "runserver"], environ={}))
+        prod = {"DOLPHA_PRODUCTION_DIR": "/prod/backend"}
+        kw = {"base_dir": "/prod/backend"}
+        self.assertFalse(should_start_scheduler(argv=["manage.py", "runserver"], environ=prod, **kw))
         self.assertTrue(
-            should_start_scheduler(argv=["manage.py", "runserver"], environ={"RUN_MAIN": "true"})
+            should_start_scheduler(argv=["manage.py", "runserver"], environ={**prod, "RUN_MAIN": "true"}, **kw)
         )
         self.assertTrue(
-            should_start_scheduler(argv=["manage.py", "runserver", "--noreload"], environ={})
+            should_start_scheduler(argv=["manage.py", "runserver", "--noreload"], environ=prod, **kw)
         )
-        self.assertFalse(should_start_scheduler(argv=["manage.py", "test"], environ={"RUN_MAIN": "true"}))
-        self.assertFalse(should_start_scheduler(argv=["manage.py", "migrate"], environ={}))
-        self.assertTrue(should_start_scheduler(argv=["gunicorn", "dolpha.wsgi:application"], environ={}))
+        self.assertFalse(
+            should_start_scheduler(argv=["manage.py", "test"], environ={**prod, "RUN_MAIN": "true"}, **kw)
+        )
+        self.assertFalse(should_start_scheduler(argv=["manage.py", "migrate"], environ=prod, **kw))
+        self.assertTrue(
+            should_start_scheduler(argv=["/venv/bin/gunicorn", "dolpha.wsgi:application"], environ=prod, **kw)
+        )
 
     @override_settings(SCHEDULER_DEFAULT=False)
     def test_should_start_scheduler_disabled_by_setting(self):
