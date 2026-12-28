@@ -192,6 +192,31 @@ def _send_message(message: str) -> None:
     thread.start()
 
 
+def send_message_sync(message: str) -> bool:
+    """텔레그램 메시지를 동기 전송한다(단발성 프로세스용 — 데몬 스레드가 종료 전에 끊기지 않도록).
+
+    Returns:
+        전송 성공 여부. 알림 비활성·테스트 중이면 False.
+    """
+    if not _NOTIFIER_ENABLED or _is_testing():
+        return False
+    if len(message) > 4096:
+        message = message[:4093] + "..."
+    try:
+        response = requests.post(
+            TELEGRAM_API_URL.format(TELEGRAM_BOT_TOKEN),
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": message},
+            timeout=10,
+        )
+    except requests.exceptions.RequestException:
+        logger.warning("텔레그램 동기 전송 네트워크 오류")
+        return False
+    if response.status_code != 200:
+        logger.warning(f"텔레그램 동기 전송 실패: HTTP {response.status_code}")
+        return False
+    return True
+
+
 def send_message_async(message: str) -> None:
     """일반 텍스트 메시지 전송 (비동기)."""
     _send_message(message)

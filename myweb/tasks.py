@@ -24,7 +24,7 @@ from dolpha.api_data import (
 )
 from dolpha.dart_parallel import run_parallel
 
-SCHEDULER_LOG = "/tmp/scheduler.log"
+SCHEDULER_LOG = os.environ.get("DOLPHA_SCHEDULER_LOG", "/tmp/scheduler.log")
 
 
 def _slog(msg: str):
@@ -469,7 +469,8 @@ def acquire_scheduler_lock() -> bool:
         fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         fd.seek(0)
         fd.truncate()
-        fd.write(str(os.getpid()))
+        # 진단용: 락 보유 프로세스의 pid와 작업 폴더를 남긴다
+        fd.write(f"{os.getpid()} {os.getcwd()}")
         fd.flush()
         _scheduler_lock_fd = fd
         return True
