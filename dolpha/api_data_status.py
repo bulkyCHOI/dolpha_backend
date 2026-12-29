@@ -14,6 +14,7 @@ from typing import List, Optional
 from ninja import Router, Schema
 from django.db.models import Count, Max, Min
 
+from myweb.markets import ETF_MARKET
 from myweb.models import Company, StockOHLCV, StockAnalysis, StockFinancialStatement, IndexOHLCV, StockIndex
 
 data_status_router = Router()
@@ -108,7 +109,7 @@ def get_summary(request):
     total = Company.objects.filter(market__in=["KOSPI", "KOSDAQ", "KONEX"]).count()
 
     # OHLCV
-    ohlcv_agg = StockOHLCV.objects.aggregate(
+    ohlcv_agg = StockOHLCV.objects.exclude(code__market=ETF_MARKET).aggregate(
         done=Count("code_id", distinct=True),
         total=Count("id"),
         latest=Max("date"),
@@ -157,7 +158,7 @@ def get_date_gaps(request, days: int = 30):
     # 최근 days일 내 날짜별 집계
     cutoff = date.today() - timedelta(days=days * 2)  # 넉넉하게 2배로 조회 후 상위 N개 추출
     rows = (
-        StockOHLCV.objects.filter(date__gte=cutoff)
+        StockOHLCV.objects.exclude(code__market=ETF_MARKET).filter(date__gte=cutoff)
         .values("date")
         .annotate(count=Count("code_id", distinct=True))
         .order_by("-date")[:days]
@@ -198,7 +199,7 @@ def get_pipeline_grid(request, days: int = 30):
 
     # 주식 OHLCV per date
     ohlcv_rows = (
-        StockOHLCV.objects.filter(date__gte=cutoff)
+        StockOHLCV.objects.exclude(code__market=ETF_MARKET).filter(date__gte=cutoff)
         .values("date")
         .annotate(count=Count("code_id", distinct=True))
         .order_by("-date")[:days]
@@ -263,13 +264,14 @@ def get_pipeline_grid(request, days: int = 30):
 def get_analysis_gap(request):
     """OHLCV 대비 기술적 분석 누락 현황"""
     ohlcv_codes = set(
-        StockOHLCV.objects.values_list("code_id", flat=True).distinct()
+        StockOHLCV.objects.exclude(code__market=ETF_MARKET)
+        .values_list("code_id", flat=True).distinct()
     )
     analysis_codes = set(
         StockAnalysis.objects.values_list("code_id", flat=True).distinct()
     )
 
-    ohlcv_agg = StockOHLCV.objects.aggregate(latest=Max("date"))
+    ohlcv_agg = StockOHLCV.objects.exclude(code__market=ETF_MARKET).aggregate(latest=Max("date"))
     analysis_agg = StockAnalysis.objects.aggregate(latest=Max("date"))
 
     return {

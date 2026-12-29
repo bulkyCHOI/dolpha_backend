@@ -274,7 +274,9 @@ def _listed_codes() -> set[str]:
     """국내 상장 종목코드 집합 (Toss 응답에 섞인 비상장/해외 코드 제외용)."""
     from myweb.models import Company
 
-    return set(Company.objects.values_list("code", flat=True))
+    from myweb.markets import ETF_MARKET
+
+    return set(Company.objects.exclude(market=ETF_MARKET).values_list("code", flat=True))
 
 
 # ──────────────────────────────────────────────────────────────
