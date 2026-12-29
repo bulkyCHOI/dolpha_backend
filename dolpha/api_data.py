@@ -4,6 +4,7 @@ from django.http import HttpResponse
 
 from . import stockCommon as Common
 from myweb.models import *  # Import the StockOHLCV model
+from myweb.markets import ETF_MARKET
 from .schemas import *
 
 from typing import Dict
@@ -2315,7 +2316,7 @@ def getAndSave_stock_dartData(request, code: str = None):
                 return 404, {"error": f"No company found with code: {code}"}
         else:
             # code가 주어지지 않은 경우 모든 회사의 OHLCV 데이터를 가져옴
-            companies = Company.objects.all()
+            companies = Company.objects.exclude(market=ETF_MARKET)
 
         print(f"Total companies: {len(companies)}")
 

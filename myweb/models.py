@@ -144,6 +144,33 @@ class StockOHLCV(models.Model):
         return f"{self.code} ({self.date})"
 
 
+class EtfMeta(models.Model):
+    """국내 상장 ETF 메타. Company(market="ETF")와 1:1.
+
+    분류 플래그는 dolpha.etf.classify가 FDR Category와 종목명으로 채운다.
+    거래대금·괴리율은 수집 시점 직전 20거래일 평균이다.
+    """
+
+    code = models.OneToOneField(
+        Company, on_delete=models.CASCADE, primary_key=True, related_name="etf_meta"
+    )
+    category = models.IntegerField(null=True, blank=True)  # FDR ETF/KR Category (1~7)
+    underlying_key = models.CharField(max_length=100, blank=True, default="")  # 중복 지수 묶음 키
+    is_leverage = models.BooleanField(default=False)
+    is_inverse = models.BooleanField(default=False)
+    is_bond = models.BooleanField(default=False)  # 채권·금리·머니마켓·CD·KOFR
+    nav = models.FloatField(null=True, blank=True)
+    avg_trading_value_20d = models.FloatField(null=True, blank=True)  # 원
+    avg_premium_pct_20d = models.FloatField(null=True, blank=True)  # |종가/NAV-1| 평균(%)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "etf_meta"
+
+    def __str__(self):
+        return f"ETF {self.code_id}"
+
+
 class StockAnalysis(models.Model):
     code = models.ForeignKey(
         Company, on_delete=models.CASCADE, related_name="analysis"
